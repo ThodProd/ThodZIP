@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, Password};
 use zip::ZipArchive;
 
+use super::embedded::{self, Trimmed};
 use super::tar_reader::{self, Filter};
 use super::volumes::{Source, VolumeReader};
 #[cfg(windows)]
@@ -30,13 +31,36 @@ fn engine(source: &Source) -> Result<Engine> {
     })
 }
 
+/// Opens a file, digging out an archive hidden behind a self-extracting stub
+/// when the outer file is not a format the built-in engines recognise.
+fn open(path: &Path) -> Result<(Source, Option<Trimmed>)> {
+    let source = Source::find(path)?;
+    if source.split() || !matches!(engine(&source)?, Engine::Libarchive) {
+        return Ok((source, None));
+    }
+    let mut head = Vec::new();
+    source
+        .reader()
+        .take(64 * 1024)
+        .read_to_end(&mut head)
+        .context("Не удалось прочитать начало файла")?;
+    if embedded::starts_with_archive(&head) {
+        return Ok((source, None));
+    }
+    let Some(trimmed) = embedded::find(source.path())? else {
+        return Ok((source, None));
+    };
+    let source = Source::find(trimmed.path())?;
+    Ok((source, Some(trimmed)))
+}
+
 pub fn inventory(
     path: &Path,
     password: &str,
     limits: Limits,
     check: &mut Check<'_>,
 ) -> Result<Inventory> {
-    let source = Source::find(path)?;
+    let (source, trimmed) = open(path)?;
     let mut output = Inventory {
         entries: Vec::new(),
         packed: source.len(),
@@ -91,7 +115,9 @@ pub fn inventory(
             anyhow::bail!("Для этого формата нужен движок Windows");
             #[cfg(windows)]
             {
-                output.engine = "libarchive".to_owned();
+                output.engine = trimmed
+                    .as_ref()
+                    .map_or_else(|| "libarchive".to_owned(), |value| format!("libarchive · {}", value.kind()));
                 ensure!(
                     !source.split(),
                     "Для этого формата разбиение на части .001 пока не поддерживается"
@@ -133,7 +159,7 @@ pub fn visit(
         }
         Ok(())
     };
-    let source = Source::find(path)?;
+    let (source, _trimmed) = open(path)?;
     match engine(&source)? {
         Engine::Zip => {
             let mut archive = ZipArchive::new(source.reader())?;

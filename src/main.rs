@@ -4,6 +4,7 @@ mod archive;
 mod operations;
 mod security;
 mod settings;
+mod shell_actions;
 mod signatures;
 mod tasks;
 mod ui;
@@ -16,35 +17,49 @@ use std::path::PathBuf;
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
+    let rest: Vec<std::ffi::OsString> = arguments.collect();
+    let paths = || rest.iter().cloned().map(PathBuf::from).collect::<Vec<_>>();
+    let mut create_sources: Option<Vec<PathBuf>> = None;
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
-        let result = match first.as_deref().and_then(OsStr::to_str) {
-            Some("--register-integrations") => Some(windows_integration::register()),
-            Some("--cleanup-integrations") => Some(windows_integration::cleanup()),
-            Some("--default-app") => Some(windows_integration::defaults()),
-            Some("--new-zip") => Some(
-                arguments
-                    .next()
-                    .map(PathBuf::from)
-                    .ok_or_else(|| anyhow::anyhow!("Укажите папку для нового архива"))
-                    .and_then(|folder| windows_integration::new_zip(&folder).map(|_| ())),
-            ),
-            _ => None,
-        };
-        if let Some(result) = result {
-            if let Err(error) = result {
-                eprintln!("{error:#}");
-                if first.as_deref() == Some(OsStr::new("--new-zip")) {
-                    rfd::MessageDialog::new()
-                        .set_title("ThodZIP")
-                        .set_description(format!("{error:#}"))
-                        .set_level(rfd::MessageLevel::Error)
-                        .show();
+        let flag = first.as_deref().and_then(OsStr::to_str);
+        if flag == Some("--pack-password") {
+            create_sources = Some(paths());
+        } else {
+            let result = match flag {
+                Some("--register-integrations") => Some(windows_integration::register()),
+                Some("--cleanup-integrations") => Some(windows_integration::cleanup()),
+                Some("--default-app") => Some(windows_integration::defaults()),
+                Some("--new-zip") => Some(
+                    rest.first()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| anyhow::anyhow!("Укажите папку для нового архива"))
+                        .and_then(|folder| windows_integration::new_zip(&folder).map(|_| ())),
+                ),
+                Some("--pack") => Some(shell_actions::pack(&paths(), "").map(|_| ())),
+                Some("--extract-here") => {
+                    Some(extract_all(&rest, shell_actions::Destination::Here))
                 }
-                std::process::exit(1);
+                Some("--extract-folder") => {
+                    Some(extract_all(&rest, shell_actions::Destination::Folder))
+                }
+                _ => None,
+            };
+            if let Some(result) = result {
+                if let Err(error) = result {
+                    eprintln!("{error:#}");
+                    if flag.is_some_and(|flag| flag.starts_with("--")) {
+                        rfd::MessageDialog::new()
+                            .set_title("ThodZIP")
+                            .set_description(format!("{error:#}"))
+                            .set_level(rfd::MessageLevel::Error)
+                            .show();
+                    }
+                    std::process::exit(1);
+                }
+                return;
             }
-            return;
         }
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--archive-worker")) {
@@ -53,8 +68,10 @@ fn main() {
         }
         return;
     }
-    let path = if first.as_deref() == Some(std::ffi::OsStr::new("--target")) {
-        arguments.next().map(PathBuf::from)
+    let path = if create_sources.is_some() {
+        None
+    } else if first.as_deref() == Some(std::ffi::OsStr::new("--target")) {
+        rest.first().map(PathBuf::from)
     } else {
         first.map(PathBuf::from)
     };
@@ -87,7 +104,14 @@ fn main() {
     if let Err(error) = eframe::run_native(
         "ThodZIP",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, settings, path)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::App::new(
+                cc,
+                settings,
+                path,
+                create_sources,
+            )))
+        }),
     ) {
         rfd::MessageDialog::new()
             .set_title("ThodZIP")
@@ -95,4 +119,17 @@ fn main() {
             .set_level(rfd::MessageLevel::Error)
             .show();
     }
+}
+
+#[cfg(windows)]
+fn extract_all(
+    arguments: &[std::ffi::OsString],
+    destination: shell_actions::Destination,
+) -> anyhow::Result<()> {
+    let paths: Vec<PathBuf> = arguments.iter().map(PathBuf::from).collect();
+    anyhow::ensure!(!paths.is_empty(), "Выберите архив для распаковки");
+    for path in paths {
+        shell_actions::extract(&path, destination)?;
+    }
+    Ok(())
 }

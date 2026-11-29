@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$HubRoot,
     [Parameter(Mandatory)][string]$Notes,
     [ValidateSet('x86_64-pc-windows-gnu', 'x86_64-pc-windows-msvc')]
@@ -18,8 +18,12 @@ try {
     if ($LASTEXITCODE) { throw 'Не удалось прочитать метаданные Cargo.' }
     $package = $metadata.packages | Where-Object name -CEQ 'thodzip'
     if ($package.version -cne $manifest.version) { throw 'Версии Cargo и манифеста расходятся.' }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     cargo build --locked --release --target $Target
-    if ($LASTEXITCODE) { throw 'Сборка Windows x64 завершилась ошибкой.' }
+    $buildCode = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    if ($buildCode) { throw 'Сборка Windows x64 завершилась ошибкой.' }
     $stage = Join-Path $output ("stage-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path (Join-Path $stage 'app/licenses') -Force | Out-Null
     Copy-Item -LiteralPath $manifestPath -Destination $stage

@@ -13,6 +13,13 @@ const NEW_KEY: &str = r".zip\ThodZIP.Archive";
 const EXTENSION_NEW: &str = r".zip\ShellNew";
 const BACKGROUND: &str = r"Directory\Background\shell\ThodZIP.NewZip";
 const OWNER: &str = "ThodZIP.Owner";
+const GROUP: &str = "ThodHUB";
+const GROUP_MARKER: &str = "ThodHubGroup";
+const PACK_VERB: &str = "ThodZIP.Pack";
+const PACK_PASSWORD_VERB: &str = "ThodZIP.PackPassword";
+const EXTRACT_VERB: &str = "ThodZIP.Extract";
+const EXTRACT_HERE_VERB: &str = "ThodZIP.ExtractHere";
+const EXTRACT_FOLDER_VERB: &str = "ThodZIP.ExtractFolder";
 const FORMATS: &[&str] = &[
     ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".iso",
     ".cab", ".cpio", ".deb", ".rpm", ".lha", ".lzh", ".lz", ".lz4",
@@ -64,7 +71,119 @@ pub fn register() -> Result<()> {
     let registered = user.create_subkey(APPLICATIONS)?.0;
     set_registration(&registered, CAPABILITIES)?;
     set_shell_new(&classes, exe)?;
+    set_context_menu(&classes, exe)?;
     notify();
+    Ok(())
+}
+
+/// Adds ThodZIP verbs to the shared «ThodHUB» Explorer cascade.
+fn set_context_menu(classes: &RegKey, exe: &str) -> Result<()> {
+    let icon = format!("\"{exe}\",0");
+    for class in ["*", "Directory"] {
+        let group = ensure_group(classes, class)?;
+        let shell = group.create_subkey("shell")?.0;
+
+        let pack = owned(&shell, PACK_VERB)?;
+        pack.set_value("", &"Запаковать")?;
+        pack.set_value("Icon", &icon)?;
+        pack.set_value("MultiSelectModel", &"Player")?;
+        pack.create_subkey("command")?
+            .0
+            .set_value("", &format!("\"{exe}\" --pack \"%1\""))?;
+
+        let password = owned(&shell, PACK_PASSWORD_VERB)?;
+        password.set_value("", &"Запаковать с паролем")?;
+        password.set_value("Icon", &icon)?;
+        password.set_value("MultiSelectModel", &"Single")?;
+        password
+            .create_subkey("command")?
+            .0
+            .set_value("", &format!("\"{exe}\" --pack-password \"%1\""))?;
+
+        if class == "*" {
+            let extract = owned(&shell, EXTRACT_VERB)?;
+            extract.set_value("MUIVerb", &"Распаковать")?;
+            extract.set_value("SubCommands", &"")?;
+            extract.set_value("Icon", &icon)?;
+            let nested = extract.create_subkey("shell")?.0;
+            for (verb, title, flag) in [
+                (EXTRACT_HERE_VERB, "Всё в текущую папку", "--extract-here"),
+                (
+                    EXTRACT_FOLDER_VERB,
+                    "В папку с названием архива",
+                    "--extract-folder",
+                ),
+            ] {
+                let item = owned(&nested, verb)?;
+                item.set_value("", &title)?;
+                item.set_value("Icon", &icon)?;
+                item.set_value("MultiSelectModel", &"Single")?;
+                item.create_subkey("command")?
+                    .0
+                    .set_value("", &format!("\"{exe}\" {flag} \"%1\""))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_group(classes: &RegKey, class: &str) -> Result<RegKey> {
+    let path = format!(r"{class}\shell\{GROUP}");
+    if let Some(key) = optional(classes.open_subkey(&path))? {
+        ensure!(
+            key.open_subkey("command").is_err(),
+            "Раздел меню ThodHUB занят другой программой"
+        );
+        if key.get_value::<u32, _>(GROUP_MARKER).ok() != Some(1) {
+            ensure!(
+                optional(key.get_value::<String, _>("MUIVerb"))?.is_none(),
+                "Раздел меню ThodHUB занят другой программой"
+            );
+        }
+    }
+    let (key, _) = classes.create_subkey(&path)?;
+    key.set_value(GROUP_MARKER, &1_u32)?;
+    key.set_value("MUIVerb", &GROUP)?;
+    key.set_value("SubCommands", &"")?;
+    Ok(key)
+}
+
+fn remove_context_menu(classes: &RegKey) -> Result<()> {
+    for class in ["*", "Directory"] {
+        let path = format!(r"{class}\shell\{GROUP}");
+        let Some(group) = optional(classes.open_subkey(&path))? else {
+            continue;
+        };
+        if let Ok(shell) = group.open_subkey_with_flags("shell", KEY_READ | KEY_WRITE) {
+            for verb in [PACK_VERB, PACK_PASSWORD_VERB] {
+                remove_owned(&shell, verb)?;
+            }
+            if let Ok(extract) = shell.open_subkey(EXTRACT_VERB)
+                && extract.get_value::<u32, _>(OWNER).ok() == Some(1)
+            {
+                drop(extract);
+                optional(shell.delete_subkey_all(EXTRACT_VERB))?;
+            }
+        }
+        drop(group);
+        remove_group_if_empty(classes, &path)?;
+    }
+    Ok(())
+}
+
+fn remove_group_if_empty(classes: &RegKey, path: &str) -> Result<()> {
+    let Some(group) = optional(classes.open_subkey(path))? else {
+        return Ok(());
+    };
+    let ours = group.get_value::<u32, _>(GROUP_MARKER).ok() == Some(1);
+    let empty = group
+        .open_subkey("shell")
+        .map(|shell| shell.enum_keys().flatten().next().is_none())
+        .unwrap_or(true);
+    drop(group);
+    if ours && empty {
+        optional(classes.delete_subkey_all(path))?;
+    }
     Ok(())
 }
 
@@ -156,6 +275,7 @@ pub fn cleanup() -> Result<()> {
         for key in [NEW_KEY, EXTENSION_NEW, BACKGROUND, APP_KEY, PROG_ID] {
             remove_owned(&classes, key)?;
         }
+        remove_context_menu(&classes)?;
     }
     if let Some(registered) =
         optional(user.open_subkey_with_flags(APPLICATIONS, KEY_QUERY_VALUE | KEY_SET_VALUE))?

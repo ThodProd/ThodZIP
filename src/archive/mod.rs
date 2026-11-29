@@ -1,3 +1,4 @@
+mod embedded;
 mod reader;
 mod tar_reader;
 mod volumes;

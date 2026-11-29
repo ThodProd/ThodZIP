@@ -14,7 +14,7 @@ use crate::operations::{Output, Request};
 use crate::settings::Settings;
 use crate::tasks::{Message, Task, Update};
 
-use dialogs::Dialog;
+use dialogs::{Create, Dialog};
 use files::Sort;
 
 struct Opened {
@@ -53,6 +53,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         settings: Settings,
         path: Option<PathBuf>,
+        create_sources: Option<Vec<PathBuf>>,
     ) -> Self {
         theme::configure(&cc.egui_ctx, settings.theme, settings.zoom);
         let mut app = Self {
@@ -71,6 +72,9 @@ impl App {
         };
         if let Some(path) = path {
             app.open_file(&cc.egui_ctx, path);
+        }
+        if let Some(sources) = create_sources.filter(|sources| !sources.is_empty()) {
+            app.dialog = Dialog::Create(Create::with_sources(sources));
         }
         app
     }
