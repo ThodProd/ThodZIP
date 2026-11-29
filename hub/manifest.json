@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "hubApi": 1,
   "id": "thodzip",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "platform": "win-x64",
   "mode": "standalone",
   "primaryLanguage": "Rust",

@@ -11,15 +11,19 @@ const PROG_ID: &str = "ThodZIP.Archive";
 const APP_KEY: &str = r"Applications\ThodZIP.exe";
 const NEW_KEY: &str = r".zip\ThodZIP.Archive";
 const EXTENSION_NEW: &str = r".zip\ShellNew";
-const BACKGROUND: &str = r"Directory\Background\shell\ThodZIP.NewZip";
+const BACKGROUND: &str = r"Directory\Background\shell\ThodHUB.ThodZIP.NewZip";
+const OLD_BACKGROUND: &str = r"Directory\Background\shell\ThodZIP.NewZip";
 const OWNER: &str = "ThodZIP.Owner";
 const EXT_OWNER: &str = "ThodZIP.ExtensionOwner";
-const GROUP: &str = "ThodHUB";
 const GROUP_MARKER: &str = "ThodHubGroup";
+const OLD_GROUP: &str = "ThodHUB";
 const MENU_MARKER: &str = "explorer-menu.disabled";
-const PACK_VERB: &str = "ThodZIP.Pack";
-const PACK_PASSWORD_VERB: &str = "ThodZIP.PackPassword";
-const EXTRACT_VERB: &str = "ThodZIP.Extract";
+const PACK_VERB: &str = "ThodHUB.ThodZIP.Pack";
+const PACK_PASSWORD_VERB: &str = "ThodHUB.ThodZIP.PackPassword";
+const EXTRACT_VERB: &str = "ThodHUB.ThodZIP.Extract";
+const OLD_PACK_VERB: &str = "ThodZIP.Pack";
+const OLD_PACK_PASSWORD_VERB: &str = "ThodZIP.PackPassword";
+const OLD_EXTRACT_VERB: &str = "ThodZIP.Extract";
 const EXTRACT_HERE_VERB: &str = "ThodZIP.ExtractHere";
 const EXTRACT_FOLDER_VERB: &str = "ThodZIP.ExtractFolder";
 const FORMATS: &[&str] = &[
@@ -112,14 +116,14 @@ pub fn set_menu_enabled(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Adds ThodZIP verbs to the shared «ThodHUB» Explorer cascade.
+/// Adds ThodZIP verbs directly to the main Explorer menu.
 fn set_context_menu(classes: &RegKey, exe: &str) -> Result<()> {
     let icon = format!("\"{exe}\",0");
     for class in ["*", "Directory"] {
-        let group = ensure_group(classes, class)?;
-        let shell = group.create_subkey("shell")?.0;
+        let shell = classes.create_subkey(format!(r"{class}\shell"))?.0;
 
         let pack = owned(&shell, PACK_VERB)?;
+        pack.set_value(GROUP_MARKER, &1_u32)?;
         pack.set_value("", &"Запаковать")?;
         pack.set_value("Icon", &icon)?;
         pack.set_value("MultiSelectModel", &"Player")?;
@@ -128,6 +132,7 @@ fn set_context_menu(classes: &RegKey, exe: &str) -> Result<()> {
             .set_value("", &format!("\"{exe}\" --pack \"%1\""))?;
 
         let password = owned(&shell, PACK_PASSWORD_VERB)?;
+        password.set_value(GROUP_MARKER, &1_u32)?;
         password.set_value("", &"Запаковать с паролем")?;
         password.set_value("Icon", &icon)?;
         password.set_value("MultiSelectModel", &"Single")?;
@@ -138,6 +143,7 @@ fn set_context_menu(classes: &RegKey, exe: &str) -> Result<()> {
 
         if class == "*" {
             let extract = owned(&shell, EXTRACT_VERB)?;
+            extract.set_value(GROUP_MARKER, &1_u32)?;
             extract.set_value("MUIVerb", &"Распаковать")?;
             extract.set_value("SubCommands", &"")?;
             extract.set_value("Icon", &icon)?;
@@ -159,50 +165,38 @@ fn set_context_menu(classes: &RegKey, exe: &str) -> Result<()> {
                     .set_value("", &format!("\"{exe}\" {flag} \"%1\""))?;
             }
         }
+        let old = format!(r"{class}\shell\{OLD_GROUP}\shell");
+        if let Some(children) = optional(
+            classes.open_subkey_with_flags(&old, KEY_READ | KEY_WRITE),
+        )? {
+            for verb in [OLD_PACK_VERB, OLD_PACK_PASSWORD_VERB, OLD_EXTRACT_VERB] {
+                remove_owned(&children, verb)?;
+            }
+        }
+        remove_group_if_empty(classes, &format!(r"{class}\shell\{OLD_GROUP}"))?;
     }
     Ok(())
 }
 
-fn ensure_group(classes: &RegKey, class: &str) -> Result<RegKey> {
-    let path = format!(r"{class}\shell\{GROUP}");
-    if let Some(key) = optional(classes.open_subkey(&path))? {
-        ensure!(
-            key.open_subkey("command").is_err(),
-            "Раздел меню ThodHUB занят другой программой"
-        );
-        if key.get_value::<u32, _>(GROUP_MARKER).ok() != Some(1) {
-            ensure!(
-                optional(key.get_value::<String, _>("MUIVerb"))?.is_none(),
-                "Раздел меню ThodHUB занят другой программой"
-            );
-        }
-    }
-    let (key, _) = classes.create_subkey(&path)?;
-    key.set_value(GROUP_MARKER, &1_u32)?;
-    key.set_value("MUIVerb", &GROUP)?;
-    key.set_value("SubCommands", &"")?;
-    Ok(key)
-}
-
 fn remove_context_menu(classes: &RegKey) -> Result<()> {
     for class in ["*", "Directory"] {
-        let path = format!(r"{class}\shell\{GROUP}");
-        let Some(group) = optional(classes.open_subkey(&path))? else {
-            continue;
-        };
-        if let Ok(shell) = group.open_subkey_with_flags("shell", KEY_READ | KEY_WRITE) {
-            for verb in [PACK_VERB, PACK_PASSWORD_VERB] {
-                remove_owned(&shell, verb)?;
+        let shell = optional(classes.open_subkey_with_flags(
+            format!(r"{class}\shell"),
+            KEY_READ | KEY_WRITE,
+        ))?;
+        if let Some(shell) = &shell {
+            for verb in [PACK_VERB, PACK_PASSWORD_VERB, EXTRACT_VERB] {
+                remove_owned(shell, verb)?;
             }
-            if let Ok(extract) = shell.open_subkey(EXTRACT_VERB)
-                && extract.get_value::<u32, _>(OWNER).ok() == Some(1)
-            {
-                drop(extract);
-                optional(shell.delete_subkey_all(EXTRACT_VERB))?;
+            let old = format!(r"{OLD_GROUP}\shell");
+            if let Ok(children) = shell.open_subkey_with_flags(&old, KEY_READ | KEY_WRITE) {
+                for verb in [OLD_PACK_VERB, OLD_PACK_PASSWORD_VERB, OLD_EXTRACT_VERB] {
+                    remove_owned(&children, verb)?;
+                }
             }
         }
-        drop(group);
-        remove_group_if_empty(classes, &path)?;
+        let old_path = format!(r"{class}\shell\{OLD_GROUP}");
+        remove_group_if_empty(classes, &old_path)?;
     }
     Ok(())
 }
@@ -235,12 +229,14 @@ fn set_shell_new(classes: &RegKey, exe: &str) -> Result<()> {
         set_empty_zip(&owned(classes, EXTENSION_NEW)?, exe)?;
     }
     let fallback = owned(classes, BACKGROUND)?;
+    fallback.set_value(GROUP_MARKER, &1_u32)?;
     fallback.set_value("MUIVerb", &"Создать ZIP-архив ThodZIP")?;
     fallback.set_value("Icon", &format!("\"{exe}\",0"))?;
     fallback
         .create_subkey("command")?
         .0
         .set_value("", &format!("\"{exe}\" --new-zip \"%V\""))?;
+    remove_owned(classes, OLD_BACKGROUND)?;
     Ok(())
 }
 
