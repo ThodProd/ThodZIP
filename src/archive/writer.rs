@@ -29,6 +29,10 @@ pub fn create(
 ) -> Result<Vec<PathBuf>> {
     ensure!(options.level <= 9, "Неверный уровень сжатия");
     ensure!(
+        !options.sfx || (options.format == Format::Zip && options.volume_bytes.is_none()),
+        "SFX-архив можно создать только в формате ZIP без разбиения на тома"
+    );
+    ensure!(
         options.password.is_empty() || options.format.supports_password(),
         "Формат не поддерживает пароль"
     );
@@ -55,6 +59,9 @@ pub fn create(
     }
     file.as_file().sync_all()?;
     progress("Сохранение", 0)?;
+    if options.sfx {
+        return make_sfx(file.path(), &destination);
+    }
     if let Some(size) = options.volume_bytes {
         return split(file.path(), &destination, size, progress);
     }
@@ -138,8 +145,30 @@ fn write_zip(
         &options.password,
         progress,
     )?;
+    if !options.comment.is_empty() {
+        archive.set_raw_comment(options.comment.clone().into_bytes().into_boxed_slice())?;
+    }
     archive.finish()?.sync_all()?;
     Ok(())
+}
+
+/// Самораспаковывающийся архив: сама программа + ZIP в конце файла. При запуске
+/// программа находит архив в собственном EXE и предлагает его распаковать.
+fn make_sfx(zip: &Path, destination: &Path) -> Result<Vec<PathBuf>> {
+    let exe = std::env::current_exe().context("Не удалось найти файл программы")?;
+    ensure!(
+        !super::has_zip_tail(&exe),
+        "Нельзя создать SFX из программы, которая уже содержит архив"
+    );
+    let parent = destination.parent().context("Нет папки архива")?;
+    let mut output = NamedTempFile::new_in(parent)?;
+    io::copy(&mut buffered_file(&exe)?, &mut output)?;
+    io::copy(&mut buffered_file(zip)?, &mut output)?;
+    output.as_file().sync_all()?;
+    output
+        .persist_noclobber(destination)
+        .context("Не удалось сохранить SFX-архив")?;
+    Ok(vec![destination.to_owned()])
 }
 
 fn add_zip(
@@ -227,7 +256,11 @@ pub fn edit_zip(
     let file = NamedTempFile::new_in(folder)?;
     let mut input = zip::ZipArchive::new(buffered_file(path)?)?;
     let mut output = ZipWriter::new(file.reopen()?);
-    output.set_raw_comment(input.comment().to_vec().into_boxed_slice())?;
+    let comment = match edit {
+        ZipEdit::Comment(text) => text.clone().into_bytes(),
+        _ => input.comment().to_vec(),
+    };
+    output.set_raw_comment(comment.into_boxed_slice())?;
     let mut seen = std::collections::HashMap::new();
     for index in 0..input.len() {
         let entry = input.by_index_raw(index)?;

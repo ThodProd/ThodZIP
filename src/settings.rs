@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::archive::Format;
 use crate::security::Limits;
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -24,6 +25,12 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     pub open_destination: bool,
     pub test_after_create: bool,
+    pub show_toolbar: bool,
+    pub show_status: bool,
+    pub favorites: Vec<PathBuf>,
+    pub last_dir: Option<PathBuf>,
+    pub default_format: Format,
+    pub default_level: u8,
 }
 
 impl Default for Settings {
@@ -36,6 +43,12 @@ impl Default for Settings {
             recent: Vec::new(),
             open_destination: false,
             test_after_create: true,
+            show_toolbar: true,
+            show_status: true,
+            favorites: Vec::new(),
+            last_dir: None,
+            default_format: Format::Zip,
+            default_level: 5,
         }
     }
 }

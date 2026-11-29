@@ -24,8 +24,6 @@ const EXTRACT_VERB: &str = "ThodHUB.ThodZIP.Extract";
 const OLD_PACK_VERB: &str = "ThodZIP.Pack";
 const OLD_PACK_PASSWORD_VERB: &str = "ThodZIP.PackPassword";
 const OLD_EXTRACT_VERB: &str = "ThodZIP.Extract";
-const EXTRACT_HERE_VERB: &str = "ThodZIP.ExtractHere";
-const EXTRACT_FOLDER_VERB: &str = "ThodZIP.ExtractFolder";
 const FORMATS: &[&str] = &[
     ".zip", ".zipx", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
     ".iso", ".cab", ".cpio", ".deb", ".rpm", ".lha", ".lzh", ".lz", ".lz4", ".jar", ".apk", ".cbz",
@@ -78,8 +76,9 @@ pub fn register() -> Result<()> {
     let registered = user.create_subkey(APPLICATIONS)?.0;
     set_registration(&registered, CAPABILITIES)?;
     set_shell_new(&classes, exe)?;
+    remove_context_menu(&classes)?;
     if !menu_disabled() {
-        set_context_menu(&classes, exe)?;
+        set_context_menu(&classes, exe, menu_cascade())?;
     }
     notify();
     Ok(())
@@ -91,7 +90,7 @@ fn menu_disabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Adds or removes ThodZIP verbs in the shared «ThodHUB» Explorer cascade.
+/// Adds or removes ThodZIP verbs in Explorer.
 pub fn set_menu_enabled(enabled: bool) -> Result<()> {
     let marker = crate::settings::data_dir()?.join(MENU_MARKER);
     let user = RegKey::predef(HKEY_CURRENT_USER);
@@ -101,7 +100,8 @@ pub fn set_menu_enabled(enabled: bool) -> Result<()> {
         let exe = exe
             .to_str()
             .ok_or_else(|| io::Error::other("Не удалось прочитать путь ThodZIP"))?;
-        set_context_menu(&classes, exe)?;
+        remove_context_menu(&classes)?;
+        set_context_menu(&classes, exe, menu_cascade())?;
         if marker.exists() {
             std::fs::remove_file(marker)?;
         }
@@ -116,80 +116,202 @@ pub fn set_menu_enabled(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Adds ThodZIP verbs directly to the main Explorer menu.
-fn set_context_menu(classes: &RegKey, exe: &str) -> Result<()> {
+struct Verb {
+    id: &'static str,
+    label: &'static str,
+    flag: &'static str,
+    /// Только для архивов (иначе для любых файлов).
+    archives: bool,
+    /// Показывать и для папок.
+    folders: bool,
+    multi: &'static str,
+    separator: bool,
+}
+
+/// Пункты как в WinRAR: открыть, извлечь (3 варианта), проверить, добавить (3 варианта).
+const VERBS: &[Verb] = &[
+    Verb {
+        id: "10Open",
+        label: "Открыть как архив ThodZIP",
+        flag: "--open",
+        archives: false,
+        folders: false,
+        multi: "Single",
+        separator: false,
+    },
+    Verb {
+        id: "20Extract",
+        label: "Извлечь файлы…",
+        flag: "--extract",
+        archives: true,
+        folders: false,
+        multi: "Single",
+        separator: true,
+    },
+    Verb {
+        id: "21ExtractHere",
+        label: "Извлечь в текущую папку",
+        flag: "--extract-here",
+        archives: true,
+        folders: false,
+        multi: "Player",
+        separator: false,
+    },
+    Verb {
+        id: "22ExtractFolder",
+        label: "Извлечь в папку с именем архива",
+        flag: "--extract-folder",
+        archives: true,
+        folders: false,
+        multi: "Player",
+        separator: false,
+    },
+    Verb {
+        id: "23Test",
+        label: "Проверить архив",
+        flag: "--test",
+        archives: true,
+        folders: false,
+        multi: "Single",
+        separator: false,
+    },
+    Verb {
+        id: "30Add",
+        label: "Добавить в архив…",
+        flag: "--add",
+        archives: false,
+        folders: true,
+        multi: "Player",
+        separator: true,
+    },
+    Verb {
+        id: "31AddZip",
+        label: "Добавить в ZIP",
+        flag: "--pack",
+        archives: false,
+        folders: true,
+        multi: "Player",
+        separator: false,
+    },
+    Verb {
+        id: "32Add7z",
+        label: "Добавить в 7Z",
+        flag: "--pack-7z",
+        archives: false,
+        folders: true,
+        multi: "Player",
+        separator: false,
+    },
+];
+
+const FLAT_PREFIX: &str = "ThodHUB.ThodZIP.";
+const MENU_PARENT: &str = "ThodHUB.ThodZIP.Menu";
+const CASCADE_MARKER: &str = "explorer-menu.cascade";
+
+fn applies_to() -> String {
+    FORMATS
+        .iter()
+        .map(|extension| format!("System.FileExtension:=\"{extension}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn menu_cascade() -> bool {
+    crate::settings::data_dir()
+        .map(|directory| directory.join(CASCADE_MARKER).is_file())
+        .unwrap_or(false)
+}
+
+/// Переключает вид меню Проводника: одним каскадом «ThodZIP» или отдельными пунктами.
+pub fn set_menu_style(cascade: bool) -> Result<()> {
+    let marker = crate::settings::data_dir()?.join(CASCADE_MARKER);
+    if cascade {
+        if let Some(parent) = marker.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&marker, [])?;
+    } else if marker.exists() {
+        std::fs::remove_file(&marker)?;
+    }
+    if !menu_disabled() {
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let (classes, _) = user.create_subkey(CLASSES)?;
+        let exe = std::env::current_exe()?;
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| io::Error::other("Не удалось прочитать путь ThodZIP"))?;
+        remove_context_menu(&classes)?;
+        set_context_menu(&classes, exe, cascade)?;
+    }
+    notify();
+    Ok(())
+}
+
+fn write_verb(parent: &RegKey, key: &str, verb: &Verb, exe: &str, icon: &str) -> Result<()> {
+    let item = owned(parent, key)?;
+    item.set_value(GROUP_MARKER, &1_u32)?;
+    item.set_value("MUIVerb", &verb.label)?;
+    item.set_value("Icon", &icon)?;
+    item.set_value("MultiSelectModel", &verb.multi)?;
+    if verb.separator {
+        item.set_value("CommandFlags", &0x20_u32)?;
+    }
+    if verb.archives {
+        item.set_value("AppliesTo", &applies_to())?;
+    }
+    item.create_subkey("command")?
+        .0
+        .set_value("", &format!("\"{exe}\" {} \"%1\"", verb.flag))?;
+    Ok(())
+}
+
+/// Добавляет пункты ThodZIP в контекстное меню Проводника.
+fn set_context_menu(classes: &RegKey, exe: &str, cascade: bool) -> Result<()> {
     let icon = format!("\"{exe}\",0");
     for class in ["*", "Directory"] {
         let shell = classes.create_subkey(format!(r"{class}\shell"))?.0;
-
-        let pack = owned(&shell, PACK_VERB)?;
-        pack.set_value(GROUP_MARKER, &1_u32)?;
-        pack.set_value("", &"Запаковать")?;
-        pack.set_value("Icon", &icon)?;
-        pack.set_value("MultiSelectModel", &"Player")?;
-        pack.create_subkey("command")?
-            .0
-            .set_value("", &format!("\"{exe}\" --pack \"%1\""))?;
-
-        let password = owned(&shell, PACK_PASSWORD_VERB)?;
-        password.set_value(GROUP_MARKER, &1_u32)?;
-        password.set_value("", &"Запаковать с паролем")?;
-        password.set_value("Icon", &icon)?;
-        password.set_value("MultiSelectModel", &"Single")?;
-        password
-            .create_subkey("command")?
-            .0
-            .set_value("", &format!("\"{exe}\" --pack-password \"%1\""))?;
-
-        if class == "*" {
-            let extract = owned(&shell, EXTRACT_VERB)?;
-            extract.set_value(GROUP_MARKER, &1_u32)?;
-            extract.set_value("MUIVerb", &"Распаковать")?;
-            extract.set_value("SubCommands", &"")?;
-            extract.set_value("Icon", &icon)?;
-            let nested = extract.create_subkey("shell")?.0;
-            for (verb, title, flag) in [
-                (EXTRACT_HERE_VERB, "Всё в текущую папку", "--extract-here"),
-                (
-                    EXTRACT_FOLDER_VERB,
-                    "В папку с названием архива",
-                    "--extract-folder",
-                ),
-            ] {
-                let item = owned(&nested, verb)?;
-                item.set_value("", &title)?;
-                item.set_value("Icon", &icon)?;
-                item.set_value("MultiSelectModel", &"Single")?;
-                item.create_subkey("command")?
-                    .0
-                    .set_value("", &format!("\"{exe}\" {flag} \"%1\""))?;
+        let verbs = VERBS.iter().filter(|verb| class == "*" || verb.folders);
+        if cascade {
+            let parent = owned(&shell, MENU_PARENT)?;
+            parent.set_value(GROUP_MARKER, &1_u32)?;
+            parent.set_value("MUIVerb", &"ThodZIP")?;
+            parent.set_value("SubCommands", &"")?;
+            parent.set_value("Icon", &icon)?;
+            let nested = parent.create_subkey("shell")?.0;
+            for verb in verbs {
+                write_verb(&nested, verb.id, verb, exe, &icon)?;
+            }
+        } else {
+            for verb in verbs {
+                write_verb(
+                    &shell,
+                    &format!("{FLAT_PREFIX}{}", verb.id),
+                    verb,
+                    exe,
+                    &icon,
+                )?;
             }
         }
-        let old = format!(r"{class}\shell\{OLD_GROUP}\shell");
-        if let Some(children) = optional(
-            classes.open_subkey_with_flags(&old, KEY_READ | KEY_WRITE),
-        )? {
-            for verb in [OLD_PACK_VERB, OLD_PACK_PASSWORD_VERB, OLD_EXTRACT_VERB] {
-                remove_owned(&children, verb)?;
-            }
-        }
-        remove_group_if_empty(classes, &format!(r"{class}\shell\{OLD_GROUP}"))?;
     }
     Ok(())
 }
 
 fn remove_context_menu(classes: &RegKey) -> Result<()> {
     for class in ["*", "Directory"] {
-        let shell = optional(classes.open_subkey_with_flags(
-            format!(r"{class}\shell"),
-            KEY_READ | KEY_WRITE,
-        ))?;
+        let shell = optional(
+            classes.open_subkey_with_flags(format!(r"{class}\shell"), KEY_READ | KEY_WRITE),
+        )?;
         if let Some(shell) = &shell {
-            for verb in [PACK_VERB, PACK_PASSWORD_VERB, EXTRACT_VERB] {
+            for verb in [PACK_VERB, PACK_PASSWORD_VERB, EXTRACT_VERB, MENU_PARENT] {
                 remove_owned(shell, verb)?;
             }
+            for verb in VERBS {
+                remove_owned(shell, &format!("{FLAT_PREFIX}{}", verb.id))?;
+            }
             let old = format!(r"{OLD_GROUP}\shell");
-            if let Ok(children) = shell.open_subkey_with_flags(&old, KEY_READ | KEY_WRITE) {
+            if let Some(children) =
+                optional(shell.open_subkey_with_flags(&old, KEY_READ | KEY_WRITE))?
+            {
                 for verb in [OLD_PACK_VERB, OLD_PACK_PASSWORD_VERB, OLD_EXTRACT_VERB] {
                     remove_owned(&children, verb)?;
                 }
@@ -313,15 +435,6 @@ pub fn cleanup() -> Result<()> {
             )? {
                 optional(key.delete_value(PROG_ID))?;
             }
-            let choice_path = format!(
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice"
-            );
-            if let Some(key) = optional(user.open_subkey(&choice_path))? {
-                if key.get_value::<String, _>("ProgId").ok().as_deref() == Some(PROG_ID) {
-                    drop(key);
-                    optional(user.delete_subkey_all(&choice_path))?;
-                }
-            }
         }
         for key in [NEW_KEY, EXTENSION_NEW, BACKGROUND, APP_KEY, PROG_ID] {
             remove_owned(&classes, key)?;
@@ -338,9 +451,6 @@ pub fn cleanup() -> Result<()> {
         }
     }
     remove_owned(&user, CAPABILITIES)?;
-    if let Ok(directory) = crate::settings::data_dir() {
-        let _ = std::fs::remove_file(directory.join(MENU_MARKER));
-    }
     notify();
     Ok(())
 }
@@ -357,42 +467,19 @@ fn remove_owned(root: &RegKey, path: &str) -> Result<()> {
 
 pub fn defaults() -> Result<()> {
     register()?;
-    let user = RegKey::predef(HKEY_CURRENT_USER);
-    let (classes, _) = user.create_subkey(CLASSES)?;
-    let mut blocked = Vec::new();
-    for extension in FORMATS {
-        let (key, _) = classes.create_subkey(extension)?;
-        key.set_value(EXT_OWNER, &1_u32)?;
-        key.set_value("", &PROG_ID)?;
-        let choice_path = format!(
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice"
-        );
-        if user.open_subkey(&choice_path).is_ok() && user.delete_subkey_all(&choice_path).is_err() {
-            blocked.push(*extension);
-        }
-        let (open_with, _) = user.create_subkey(format!(
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\OpenWithProgids"
-        ))?;
-        open_with.set_raw_value(
-            PROG_ID,
-            &RegValue {
-                vtype: REG_NONE,
-                bytes: Vec::new(),
-            },
-        )?;
-    }
-    notify();
-    if !blocked.is_empty() {
-        open_default_apps()?;
-    }
-    Ok(())
+    open_default_apps()
 }
 
 fn open_default_apps() -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("cmd")
-        .args(["/C", "start", "", "ms-settings:defaultapps"])
+        .args([
+            "/C",
+            "start",
+            "",
+            "ms-settings:defaultapps?registeredAppUser=ThodZIP",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
@@ -433,5 +520,52 @@ unsafe extern "system" {
 fn notify() {
     unsafe {
         SHChangeNotify(0x08000000, 0, std::ptr::null(), std::ptr::null());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_explorer_commands_and_preserves_other_entries() -> Result<()> {
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let scratch = tempfile::tempdir()?;
+        let path = format!(
+            r"Software\ThodZIP.Tests\{}",
+            scratch
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+        let (classes, _) = user.create_subkey(&path)?;
+        let result = (|| -> Result<()> {
+            let shell = classes.create_subkey(r"*\shell")?.0;
+            owned(&shell, PACK_VERB)?;
+            shell.create_subkey(r"ThodHUB\shell\OtherApp")?;
+
+            remove_context_menu(&classes)?;
+            set_context_menu(&classes, r"C:\ThodZIP\ThodZIP.exe", false)?;
+            ensure!(optional(shell.open_subkey(PACK_VERB))?.is_none());
+            let command = shell.open_subkey(r"ThodHUB.ThodZIP.23Test\command")?;
+            ensure!(
+                command.get_value::<String, _>("")? == r#""C:\ThodZIP\ThodZIP.exe" --test "%1""#
+            );
+
+            remove_context_menu(&classes)?;
+            set_context_menu(&classes, r"C:\ThodZIP\ThodZIP.exe", true)?;
+            ensure!(optional(shell.open_subkey("ThodHUB.ThodZIP.23Test"))?.is_none());
+            shell.open_subkey(r"ThodHUB.ThodZIP.Menu\shell\23Test\command")?;
+
+            remove_context_menu(&classes)?;
+            ensure!(optional(shell.open_subkey(MENU_PARENT))?.is_none());
+            shell.open_subkey(r"ThodHUB\shell\OtherApp")?;
+            Ok(())
+        })();
+        drop(classes);
+        let cleanup = user.delete_subkey_all(&path);
+        result?;
+        Ok(cleanup?)
     }
 }

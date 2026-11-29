@@ -1,4 +1,5 @@
 mod embedded;
+mod external;
 mod reader;
 mod tar_reader;
 mod volumes;
@@ -15,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::security::{Limits, archive_path};
 
-pub use reader::{inventory, visit};
+pub use external::tool as external_tool;
+pub use reader::{has_zip_tail, inventory, visit};
 pub use writer::{create, edit_zip};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -67,6 +69,9 @@ pub struct CreateOptions {
     pub password: String,
     pub hide_names: bool,
     pub volume_bytes: Option<u64>,
+    pub comment: String,
+    pub delete_after: bool,
+    pub sfx: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,6 +85,7 @@ pub enum ZipEdit {
         from: String,
         name: String,
     },
+    Comment(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,4 +185,127 @@ fn buffered_file(path: &Path) -> Result<std::io::BufReader<std::fs::File>> {
         256 * 1024,
         std::fs::File::open(path)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::Limits;
+
+    fn make_zip(dir: &Path) -> PathBuf {
+        let source = dir.join("data");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("a.txt"), "hello").unwrap();
+        std::fs::write(source.join("sub/b.txt"), "world").unwrap();
+        let destination = dir.join("out.zip");
+        let options = CreateOptions {
+            destination: destination.clone(),
+            sources: vec![source],
+            format: Format::Zip,
+            level: 5,
+            password: String::new(),
+            hide_names: false,
+            volume_bytes: None,
+            comment: "c".into(),
+            delete_after: false,
+            sfx: false,
+        };
+        create(&options, Limits::default(), &mut |_, _| Ok(())).unwrap();
+        destination
+    }
+
+    fn names(path: &Path) -> Vec<String> {
+        let inv = inventory(path, "", Limits::default(), &mut || Ok(())).unwrap();
+        let mut v: Vec<_> = inv.entries.iter().map(|e| e.name.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn opens_zip_prefixed_by_exe_stub() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = make_zip(dir.path());
+        let mut bytes = vec![b'M', b'Z'];
+        bytes.extend((0..5000u32).map(|i| (i % 251) as u8));
+        bytes.extend(std::fs::read(&zip).unwrap());
+        let exe = dir.path().join("setup.exe");
+        std::fs::write(&exe, bytes).unwrap();
+        assert!(has_zip_tail(&exe));
+        assert_eq!(
+            names(&exe),
+            ["data", "data/a.txt", "data/sub", "data/sub/b.txt"]
+        );
+    }
+
+    #[test]
+    fn opens_tar_gz_with_wrong_extension_and_rejects_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("f.txt");
+        std::fs::write(&source, "xx").unwrap();
+        let destination = dir.path().join("weird.bin");
+        let options = CreateOptions {
+            destination: destination.clone(),
+            sources: vec![source],
+            format: Format::TarGz,
+            level: 5,
+            password: String::new(),
+            hide_names: false,
+            volume_bytes: None,
+            comment: String::new(),
+            delete_after: false,
+            sfx: false,
+        };
+        create(&options, Limits::default(), &mut |_, _| Ok(())).unwrap();
+        assert_eq!(names(&destination), ["f.txt"]);
+        let noise = dir.path().join("noise.dat");
+        std::fs::write(&noise, vec![7u8; 4096]).unwrap();
+        assert!(inventory(&noise, "", Limits::default(), &mut || Ok(())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    use crate::security::Limits;
+
+    #[test]
+    fn opens_rare_format_through_7zip() {
+        let Some(tool) = external_tool() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("d/x")).unwrap();
+        std::fs::write(dir.path().join("d/x/f.txt"), "payload").unwrap();
+        let wim = dir.path().join("rare.wim");
+        let ok = std::process::Command::new(tool)
+            .current_dir(dir.path())
+            .args(["a", "-twim"])
+            .arg(&wim)
+            .arg("d")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok);
+        let inv = inventory(&wim, "", Limits::default(), &mut || Ok(())).unwrap();
+        assert!(inv.engine.contains("7-Zip"), "{}", inv.engine);
+        let mut got = Vec::new();
+        visit(
+            &wim,
+            "",
+            &[],
+            Limits::default(),
+            &mut || Ok(()),
+            &mut |e, r| {
+                let mut s = String::new();
+                r.read_to_string(&mut s)?;
+                got.push((e.name.clone(), s));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            got.iter()
+                .any(|(n, s)| n.ends_with("f.txt") && s == "payload"),
+            "{got:?}"
+        );
+    }
 }

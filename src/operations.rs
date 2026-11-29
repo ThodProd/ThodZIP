@@ -18,14 +18,6 @@ pub enum Conflict {
     Newer,
 }
 
-impl Conflict {
-    pub const OPTIONS: [(Self, &'static str); 3] = [
-        (Self::Keep, "Пропустить"),
-        (Self::Replace, "Заменить"),
-        (Self::Rename, "Переименовать"),
-    ];
-}
-
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Open {
@@ -38,6 +30,13 @@ pub enum Request {
         selected: Vec<String>,
         destination: PathBuf,
         conflict: Conflict,
+        flatten: bool,
+    },
+    /// Достаёт один файл во временную папку, чтобы открыть его программой по умолчанию.
+    Run {
+        path: PathBuf,
+        password: String,
+        name: String,
     },
     Test {
         path: PathBuf,
@@ -72,6 +71,9 @@ pub enum Output {
     },
     Created(Vec<PathBuf>),
     Verified,
+    Run {
+        file: PathBuf,
+    },
     Preview {
         name: String,
         bytes: Vec<u8>,
@@ -105,10 +107,12 @@ pub fn run(request: &Request, limits: Limits, report: &mut impl Reporter) -> Res
             selected,
             destination,
             conflict,
+            flatten,
         } => {
             let mut output = Extraction {
                 destination,
                 conflict: *conflict,
+                flatten: *flatten,
                 saved: 0,
                 skipped: 0,
             };
@@ -124,6 +128,35 @@ pub fn run(request: &Request, limits: Limits, report: &mut impl Reporter) -> Res
                 saved: output.saved,
                 skipped: output.skipped,
                 destination: destination.clone(),
+            })
+        }
+        Request::Run {
+            path,
+            password,
+            name,
+        } => {
+            let folder = tempfile::Builder::new().prefix("thodzip-").tempdir()?;
+            let destination = folder.path().to_owned();
+            // Папка остаётся на диске: файл ещё должен открыться во внешней программе.
+            std::mem::forget(folder);
+            let mut output = Extraction {
+                destination: &destination,
+                conflict: Conflict::Replace,
+                flatten: false,
+                saved: 0,
+                skipped: 0,
+            };
+            transfer(
+                path,
+                password,
+                std::slice::from_ref(name),
+                limits,
+                report,
+                |entry, reader, progress| output.write(entry, reader, progress),
+            )?;
+            ensure!(output.saved == 1, "Выберите один файл");
+            Ok(Output::Run {
+                file: destination.join(name),
             })
         }
         Request::Test { path, password } => {
@@ -177,6 +210,32 @@ pub fn run(request: &Request, limits: Limits, report: &mut impl Reporter) -> Res
                 bytes = bytes.saturating_add(count);
                 report.progress(current, bytes, 0, None)
             })?;
+            if options.delete_after {
+                // Исходные файлы удаляются только после успешной проверки готового архива.
+                let first = paths.first().context("Архив не создан")?;
+                transfer(
+                    first,
+                    &options.password,
+                    &[],
+                    limits,
+                    report,
+                    |entry, reader, progress| {
+                        if !entry.folder {
+                            copy(reader, &mut io::sink(), entry.size, progress)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .context("Проверка архива не пройдена, исходные файлы не удалены")?;
+                for source in &options.sources {
+                    let info = fs::symlink_metadata(source)?;
+                    if info.is_dir() {
+                        fs::remove_dir_all(source)?;
+                    } else {
+                        fs::remove_file(source)?;
+                    }
+                }
+            }
             Ok(Output::Created(paths))
         }
         Request::Edit {
@@ -272,6 +331,7 @@ fn transfer(
 struct Extraction<'a> {
     destination: &'a Path,
     conflict: Conflict,
+    flatten: bool,
     saved: usize,
     skipped: usize,
 }
@@ -284,10 +344,16 @@ impl Extraction<'_> {
         progress: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         if entry.folder {
-            ensure_directory(self.destination, &entry.name)?;
+            if !self.flatten {
+                ensure_directory(self.destination, &entry.name)?;
+            }
             return Ok(());
         }
-        let (parent, name) = entry.name.rsplit_once('/').unwrap_or(("", &entry.name));
+        let (parent, name) = if self.flatten {
+            ("", entry.name.rsplit('/').next().unwrap_or(&entry.name))
+        } else {
+            entry.name.rsplit_once('/').unwrap_or(("", &entry.name))
+        };
         let folder = ensure_directory(self.destination, parent)?;
         let target = folder.join(name);
         let existing = match fs::symlink_metadata(&target) {

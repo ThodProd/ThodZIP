@@ -31,6 +31,11 @@ pub enum Destination {
 
 /// Packs the selected items into a new ZIP next to them and returns its path.
 pub fn pack(paths: &[PathBuf], password: &str) -> Result<PathBuf> {
+    pack_as(paths, password, Format::Zip)
+}
+
+/// То же, но в выбранном формате (ZIP или 7Z).
+pub fn pack_as(paths: &[PathBuf], password: &str, format: Format) -> Result<PathBuf> {
     ensure!(!paths.is_empty(), "Выберите файлы или папки для архива");
     let first = paths[0]
         .canonicalize()
@@ -51,16 +56,19 @@ pub fn pack(paths: &[PathBuf], password: &str) -> Result<PathBuf> {
     }
     .filter(|value| !value.is_empty())
     .unwrap_or_else(|| "Архив".to_owned());
-    let destination = free_name(&parent, &base, "zip");
+    let destination = free_name(&parent, &base, format.extension());
     let settings = Settings::load();
     let options = CreateOptions {
         destination: destination.clone(),
         sources: paths.to_vec(),
-        format: Format::Zip,
+        format,
         level: 5,
         password: password.to_owned(),
         hide_names: false,
         volume_bytes: None,
+        comment: String::new(),
+        delete_after: false,
+        sfx: false,
     };
     operations::run(&Request::Create(options), settings.limits, &mut Quiet)?;
     Ok(destination)
@@ -98,6 +106,7 @@ pub fn extract(path: &Path, destination: Destination) -> Result<PathBuf> {
             selected: Vec::new(),
             destination: folder.clone(),
             conflict: Conflict::Keep,
+            flatten: false,
         },
         settings.limits,
         &mut Quiet,
@@ -108,7 +117,9 @@ pub fn extract(path: &Path, destination: Destination) -> Result<PathBuf> {
 /// «a.tar.gz» becomes «a», «photo.zip» becomes «photo».
 fn archive_stem(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    for suffix in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz"] {
+    for suffix in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz",
+    ] {
         if lower.ends_with(suffix) {
             return name[..name.len() - suffix.len()].to_owned();
         }
@@ -120,7 +131,7 @@ fn archive_stem(name: &str) -> String {
 }
 
 /// Picks «Имя.zip», «Имя (2).zip», … without touching existing archives.
-fn free_name(folder: &Path, base: &str, extension: &str) -> PathBuf {
+pub(crate) fn free_name(folder: &Path, base: &str, extension: &str) -> PathBuf {
     let mut candidate = folder.join(format!("{base}.{extension}"));
     let mut index = 1_u32;
     while candidate.exists() {

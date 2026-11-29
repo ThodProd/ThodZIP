@@ -12,71 +12,89 @@ mod ui;
 mod windows_integration;
 
 use eframe::egui;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+
+use ui::Launch;
 
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
-    let rest: Vec<std::ffi::OsString> = arguments.collect();
+    let rest: Vec<OsString> = arguments.collect();
     let paths = || rest.iter().cloned().map(PathBuf::from).collect::<Vec<_>>();
-    let mut create_sources: Option<Vec<PathBuf>> = None;
-    #[cfg(windows)]
-    {
-        use std::ffi::OsStr;
-        let flag = first.as_deref().and_then(OsStr::to_str);
-        if flag == Some("--pack-password") {
-            create_sources = Some(paths());
-        } else {
-            let result = match flag {
-                Some("--register-integrations") => Some(windows_integration::register()),
-                Some("--enable-menu") => Some(windows_integration::set_menu_enabled(true)),
-                Some("--disable-menu") => Some(windows_integration::set_menu_enabled(false)),
-                Some("--cleanup-integrations") => Some(windows_integration::cleanup()),
-                Some("--default-app") => Some(windows_integration::defaults()),
-                Some("--new-zip") => Some(
-                    rest.first()
-                        .map(PathBuf::from)
-                        .ok_or_else(|| anyhow::anyhow!("Укажите папку для нового архива"))
-                        .and_then(|folder| windows_integration::new_zip(&folder).map(|_| ())),
-                ),
-                Some("--pack") => Some(shell_actions::pack(&paths(), "").map(|_| ())),
-                Some("--extract-here") => {
-                    Some(extract_all(&rest, shell_actions::Destination::Here))
-                }
-                Some("--extract-folder") => {
-                    Some(extract_all(&rest, shell_actions::Destination::Folder))
-                }
-                _ => None,
-            };
-            if let Some(result) = result {
-                if let Err(error) = result {
-                    eprintln!("{error:#}");
-                    if flag.is_some_and(|flag| flag.starts_with("--")) {
-                        rfd::MessageDialog::new()
-                            .set_title("ThodZIP")
-                            .set_description(format!("{error:#}"))
-                            .set_level(rfd::MessageLevel::Error)
-                            .show();
-                    }
-                    std::process::exit(1);
-                }
-                return;
-            }
+    let flag = first.as_deref().and_then(OsStr::to_str);
+
+    // Команды без окна: регистрация в системе и быстрые действия из меню Проводника.
+    let quiet: Option<anyhow::Result<()>> = match flag {
+        #[cfg(windows)]
+        Some("--register-integrations") => Some(windows_integration::register()),
+        #[cfg(windows)]
+        Some("--enable-menu") => Some(windows_integration::set_menu_enabled(true)),
+        #[cfg(windows)]
+        Some("--disable-menu") => Some(windows_integration::set_menu_enabled(false)),
+        #[cfg(windows)]
+        Some("--menu-style") => Some(windows_integration::set_menu_style(
+            rest.first().and_then(|value| value.to_str()) == Some("cascade"),
+        )),
+        #[cfg(windows)]
+        Some("--cleanup-integrations") => Some(windows_integration::cleanup()),
+        #[cfg(windows)]
+        Some("--default-app") => Some(windows_integration::defaults()),
+        #[cfg(windows)]
+        Some("--new-zip") => Some(
+            rest.first()
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("Укажите папку для нового архива"))
+                .and_then(|folder| windows_integration::new_zip(&folder).map(|_| ())),
+        ),
+        Some("--pack") => Some(shell_actions::pack(&paths(), "").map(|_| ())),
+        Some("--pack-7z") => {
+            Some(shell_actions::pack_as(&paths(), "", archive::Format::SevenZip).map(|_| ()))
         }
+        Some("--extract-here") => Some(extract_all(&rest, shell_actions::Destination::Here)),
+        Some("--extract-folder") => Some(extract_all(&rest, shell_actions::Destination::Folder)),
+        _ => None,
+    };
+    if let Some(result) = quiet {
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            rfd::MessageDialog::new()
+                .set_title("ThodZIP")
+                .set_description(format!("{error:#}"))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            std::process::exit(1);
+        }
+        return;
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--archive-worker")) {
+    if flag == Some("--archive-worker") {
         if tasks::worker().is_err() {
             std::process::exit(1);
         }
         return;
     }
-    let path = if create_sources.is_some() {
-        None
-    } else if first.as_deref() == Some(std::ffi::OsStr::new("--target")) {
-        rest.first().map(PathBuf::from)
-    } else {
-        first.map(PathBuf::from)
+
+    let launch = match flag {
+        Some("--add" | "--pack-password") => Some(Launch::Add(paths())),
+        Some("--extract") => rest.first().map(|path| Launch::Extract(path.into())),
+        Some("--test") => rest.first().map(|path| Launch::Test(path.into())),
+        Some("--open" | "--target") => rest.first().map(|path| Launch::Open(path.into())),
+        Some(other) if other.starts_with("--") => None,
+        _ => match (&first, rest.is_empty()) {
+            (Some(path), true) => Some(Launch::Open(path.into())),
+            (Some(path), false) => {
+                let mut all = vec![PathBuf::from(path)];
+                all.extend(paths());
+                Some(Launch::Add(all))
+            }
+            // Запуск без параметров: если в самом EXE лежит архив — это SFX.
+            (None, _) => std::env::current_exe()
+                .ok()
+                .filter(|exe| archive::has_zip_tail(exe))
+                .map(Launch::Sfx),
+        },
     };
+
     let settings = settings::Settings::load();
     let icon = ico::IconDir::read(std::io::Cursor::new(include_bytes!(
         "../assets/thodzip.ico"
@@ -94,8 +112,10 @@ fn main() {
         height: icon.height(),
     });
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([settings.size[0].max(720.0), settings.size[1].max(560.0)])
-        .with_min_inner_size([720.0, 560.0]);
+        .with_inner_size([settings.size[0].max(760.0), settings.size[1].max(520.0)])
+        .with_min_inner_size([640.0, 420.0])
+        .with_title("ThodZIP")
+        .with_drag_and_drop(true);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
@@ -106,14 +126,7 @@ fn main() {
     if let Err(error) = eframe::run_native(
         "ThodZIP",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::App::new(
-                cc,
-                settings,
-                path,
-                create_sources,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, settings, launch)))),
     ) {
         rfd::MessageDialog::new()
             .set_title("ThodZIP")
@@ -123,9 +136,8 @@ fn main() {
     }
 }
 
-#[cfg(windows)]
 fn extract_all(
-    arguments: &[std::ffi::OsString],
+    arguments: &[OsString],
     destination: shell_actions::Destination,
 ) -> anyhow::Result<()> {
     let paths: Vec<PathBuf> = arguments.iter().map(PathBuf::from).collect();

@@ -1,13 +1,30 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Context, Ui};
+use eframe::egui::{self, Align, Context, Layout, Ui};
 use zeroize::Zeroizing;
 
 use crate::archive::{CreateOptions, Format, ZipEdit};
 use crate::operations::{Conflict, Request};
-use crate::settings::Theme;
+use crate::settings::{Settings, Theme};
 
 use super::{App, format_size, primary, theme};
+
+const LEVELS: [(u8, &str); 6] = [
+    (0, "Без сжатия"),
+    (1, "Скоростной"),
+    (3, "Быстрый"),
+    (5, "Обычный"),
+    (7, "Хороший"),
+    (9, "Максимальный"),
+];
+
+const VOLUMES: [(u64, &str); 5] = [
+    (0, "Не разбивать"),
+    (100, "100 МБ"),
+    (650, "650 МБ (CD)"),
+    (700, "700 МБ (CD)"),
+    (4095, "4095 МБ (FAT32)"),
+];
 
 #[derive(Default)]
 pub(super) enum Dialog {
@@ -16,17 +33,13 @@ pub(super) enum Dialog {
     Create(Create),
     Unlock(PathBuf),
     TestPassword,
-    Add,
     Remove(Vec<String>),
     Rename {
         from: String,
         name: String,
     },
-    Extract {
-        destination: PathBuf,
-        conflict: Conflict,
-    },
-    Settings,
+    Extract(ExtractForm),
+    Settings(usize),
     Properties,
     Preview(Preview),
     Hash {
@@ -35,39 +48,106 @@ pub(super) enum Dialog {
         expected: String,
         status: Option<Result<String, String>>,
     },
+    Comment(String),
+    Wizard,
+    About,
+    ConfirmRun(PathBuf),
+}
+
+pub(super) struct ExtractForm {
+    destination: String,
+    conflict: Conflict,
+    flatten: bool,
+    open_after: bool,
+}
+
+impl ExtractForm {
+    pub(super) fn new(destination: PathBuf, settings: &Settings) -> Self {
+        Self {
+            destination: destination.display().to_string(),
+            conflict: Conflict::Replace,
+            flatten: false,
+            open_after: settings.open_destination,
+        }
+    }
 }
 
 pub(super) struct Create {
     format: Format,
     level: u8,
     sources: Vec<PathBuf>,
+    name: String,
+    tab: usize,
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
     show_password: bool,
     hide_names: bool,
     volume: u64,
+    sfx: bool,
+    delete_after: bool,
+    comment: String,
+    error: String,
 }
 
-impl Default for Create {
-    fn default() -> Self {
+/// Имя архива по умолчанию: имя единственного объекта или имя общей папки.
+pub(super) fn base_name(sources: &[PathBuf]) -> String {
+    let first = sources
+        .first()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+    let name = match (&first, sources.len()) {
+        (Some(path), 1) => path.file_stem().or_else(|| path.file_name()),
+        (Some(path), _) => path.parent().and_then(Path::file_name),
+        _ => None,
+    };
+    name.map(|v| v.to_string_lossy().into_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "Архив".to_owned())
+}
+
+fn retarget(name: &str, format: Format, sfx: bool) -> String {
+    let mut stem = name;
+    for suffix in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".7z", ".tar", ".exe",
+    ] {
+        if name.to_lowercase().ends_with(suffix) {
+            stem = &name[..name.len() - suffix.len()];
+            break;
+        }
+    }
+    let extension = if sfx && format == Format::Zip {
+        "exe"
+    } else {
+        format.extension()
+    };
+    format!("{stem}.{extension}")
+}
+
+impl Create {
+    pub(super) fn new(settings: &Settings, sources: Vec<PathBuf>) -> Self {
+        let parent = sources
+            .first()
+            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let base = base_name(&sources);
+        let name = match parent {
+            Some(parent) => parent.join(&base).display().to_string(),
+            None => base,
+        };
         Self {
-            format: Format::Zip,
-            level: 5,
-            sources: Vec::new(),
+            format: settings.default_format,
+            level: settings.default_level,
+            name: retarget(&name, settings.default_format, false),
+            sources,
+            tab: 0,
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             show_password: false,
             hide_names: false,
             volume: 0,
-        }
-    }
-}
-
-impl Create {
-    pub(super) fn with_sources(sources: Vec<PathBuf>) -> Self {
-        Self {
-            sources,
-            ..Default::default()
+            sfx: false,
+            delete_after: false,
+            comment: String::new(),
+            error: String::new(),
         }
     }
 }
@@ -128,21 +208,39 @@ impl Preview {
     }
 }
 
+fn footer(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
+    ui.add_space(4.0);
+    ui.separator();
+    let mut out = None;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.button("Отмена").clicked() {
+            out = Some(false);
+        }
+        if ui.add_enabled(enabled, primary(ok)).clicked() {
+            out = Some(true);
+        }
+    });
+    out
+}
+
 impl App {
     pub(super) fn show_dialog(&mut self, ctx: &Context) {
         let mut dialog = std::mem::take(&mut self.dialog);
         let heading = match &dialog {
             Dialog::None => return,
-            Dialog::Create(_) => "Создать архив",
-            Dialog::Unlock(_) | Dialog::TestPassword => "Пароль архива",
-            Dialog::Add => "Добавить в ZIP",
-            Dialog::Remove(_) => "Удалить из архива",
+            Dialog::Create(_) => "Имя и параметры архива",
+            Dialog::Unlock(_) | Dialog::TestPassword => "Введите пароль",
+            Dialog::Remove(_) => "Удаление файлов",
             Dialog::Rename { .. } => "Переименовать",
-            Dialog::Extract { .. } => "Распаковать",
-            Dialog::Settings => "Настройки",
-            Dialog::Properties => "Свойства архива",
-            Dialog::Preview(_) => "Предпросмотр",
+            Dialog::Extract(_) => "Путь и параметры извлечения",
+            Dialog::Settings(_) => "Настройки",
+            Dialog::Properties => "Информация об архиве",
+            Dialog::Preview(_) => "Просмотр",
             Dialog::Hash { .. } => "Контрольные суммы",
+            Dialog::Comment(_) => "Комментарий к архиву",
+            Dialog::Wizard => "Мастер",
+            Dialog::About => "О программе ThodZIP",
+            Dialog::ConfirmRun(_) => "Запуск файла из архива",
         };
         let mut visible = !ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut done = false;
@@ -150,147 +248,223 @@ impl App {
             .id(egui::Id::new("dialog"))
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(440.0)
+            .default_width(480.0)
             .open(&mut visible)
             .show(ctx, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 match &mut dialog {
                     Dialog::None => (),
                     Dialog::Unlock(path) => {
                         ui.label(path.file_name().unwrap_or_default().to_string_lossy());
                         password(ui, &mut self.password, false);
-                        if ui
-                            .add_enabled(!self.password.is_empty(), primary("Открыть"))
-                            .clicked()
-                        {
-                            self.start(
-                                ctx,
-                                "Чтение архива",
-                                Request::Open {
-                                    path: path.clone(),
-                                    password: self.password.to_string(),
-                                },
-                            );
-                            done = true;
+                        match footer(ui, "OK", !self.password.is_empty()) {
+                            Some(true) => {
+                                self.start(
+                                    ctx,
+                                    "Чтение архива",
+                                    Request::Open {
+                                        path: path.clone(),
+                                        password: self.password.to_string(),
+                                    },
+                                );
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
                         }
                     }
                     Dialog::TestPassword => {
                         password(ui, &mut self.password, false);
-                        if ui
-                            .add_enabled(!self.password.is_empty(), primary("Проверить"))
-                            .clicked()
-                        {
-                            self.test(ctx);
-                            done = true;
-                        }
-                    }
-                    Dialog::Add => {
-                        ui.label("Одноимённые файлы внутри ZIP будут обновлены.");
-                        password(ui, &mut self.password, false);
-                        let mut sources = Vec::new();
-                        ui.horizontal(|ui| {
-                            if ui.button("Выбрать файлы").clicked() {
-                                sources = rfd::FileDialog::new().pick_files().unwrap_or_default();
+                        match footer(ui, "OK", !self.password.is_empty()) {
+                            Some(true) => {
+                                done = true;
+                                self.test(ctx);
                             }
-                            if ui.button("Выбрать папку").clicked() {
-                                sources.extend(rfd::FileDialog::new().pick_folder());
-                            }
-                        });
-                        if !sources.is_empty() {
-                            self.edit(
-                                ctx,
-                                ZipEdit::Add {
-                                    sources,
-                                    folder: self.folder.clone(),
-                                },
-                            );
-                            done = true;
+                            Some(false) => done = true,
+                            None => (),
                         }
                     }
                     Dialog::Remove(paths) => {
-                        ui.label(format!(
-                            "Удалить выбранные элементы из ZIP? Выбрано: {}",
-                            paths.len()
-                        ));
-                        let remove = egui::Button::new(
-                            egui::RichText::new("Удалить").color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(185, 47, 58));
-                        if ui.add(remove).clicked() {
-                            self.edit(ctx, ZipEdit::Remove(paths.clone()));
-                            done = true;
+                        ui.label(format!("Удалить из архива выбранные элементы ({})?", paths.len()));
+                        match footer(ui, "Удалить", true) {
+                            Some(true) => {
+                                self.edit(ctx, ZipEdit::Remove(paths.clone()));
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
                         }
                     }
                     Dialog::Rename { from, name } => {
-                        ui.add(egui::TextEdit::singleline(name));
-                        if ui
-                            .add_enabled(!name.trim().is_empty(), primary("Сохранить имя"))
-                            .clicked()
-                        {
-                            self.edit(
-                                ctx,
-                                ZipEdit::Rename {
-                                    from: from.clone(),
-                                    name: name.clone(),
-                                },
-                            );
-                            done = true;
+                        ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                        match footer(ui, "OK", !name.trim().is_empty()) {
+                            Some(true) => {
+                                self.edit(
+                                    ctx,
+                                    ZipEdit::Rename {
+                                        from: from.clone(),
+                                        name: name.clone(),
+                                    },
+                                );
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
                         }
                     }
                     Dialog::Create(form) => {
-                        if let Some(options) = create_form(ui, form) {
-                            self.created_password = Zeroizing::new(options.password.clone());
-                            self.start(ctx, "Создание архива", Request::Create(options));
-                            done = true;
+                        let dir = self.dir.clone();
+                        match create_form(ui, form, &dir) {
+                            Some(Ok(options)) => {
+                                self.settings.default_format = form.format;
+                                self.settings.default_level = form.level;
+                                self.created_password = Zeroizing::new(options.password.clone());
+                                self.start(ctx, "Создание архива", Request::Create(options));
+                                done = true;
+                            }
+                            Some(Err(true)) => done = true,
+                            _ => (),
                         }
                     }
-                    Dialog::Extract {
-                        destination,
-                        conflict,
-                    } => {
-                        ui.label(destination.display().to_string());
+                    Dialog::Extract(form) => {
+                        ui.label("Папка назначения");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.destination)
+                                    .desired_width(ui.available_width() - 90.0),
+                            );
+                            if ui.button("Обзор…").clicked()
+                                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                            {
+                                form.destination = dir.display().to_string();
+                            }
+                        });
                         ui.label(if self.selected.is_empty() {
-                            "Извлечь весь архив".to_owned()
+                            "Будет извлечён весь архив".to_owned()
                         } else {
                             format!("Выбрано элементов: {}", self.selected.len())
                         });
                         ui.separator();
                         ui.strong("Если файл уже существует");
                         ui.horizontal_wrapped(|ui| {
-                            for (value, label) in Conflict::OPTIONS {
-                                ui.selectable_value(conflict, value, label);
+                            for (value, label) in [
+                                (Conflict::Replace, "Заменять"),
+                                (Conflict::Keep, "Пропускать"),
+                                (Conflict::Rename, "Переименовывать"),
+                            ] {
+                                ui.selectable_value(&mut form.conflict, value, label);
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.checkbox(&mut form.flatten, "Без путей (все файлы в одну папку)");
+                        ui.checkbox(&mut form.open_after, "Открыть папку после извлечения");
                         password(ui, &mut self.password, false);
-                        if ui.add(primary("Распаковать")).clicked() {
-                            if let Some(open) = &self.open {
-                                self.start(
-                                    ctx,
-                                    "Распаковка",
-                                    Request::Extract {
-                                        path: open.path.clone(),
-                                        password: self.password.to_string(),
-                                        selected: self.selected.iter().cloned().collect(),
-                                        destination: destination.clone(),
-                                        conflict: *conflict,
-                                    },
-                                );
+                        match footer(ui, "OK", !form.destination.trim().is_empty()) {
+                            Some(true) => {
+                                let destination = PathBuf::from(form.destination.trim());
+                                match std::fs::create_dir_all(&destination) {
+                                    Ok(()) => {
+                                        self.settings.open_destination = form.open_after;
+                                        if let Some(open) = &self.open {
+                                            self.start(
+                                                ctx,
+                                                "Извлечение",
+                                                Request::Extract {
+                                                    path: open.path.clone(),
+                                                    password: self.password.to_string(),
+                                                    selected: self.selected.iter().cloned().collect(),
+                                                    destination,
+                                                    conflict: form.conflict,
+                                                    flatten: form.flatten,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Err(error) => self.error(format!("Не удалось создать папку: {error}")),
+                                }
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
+                        }
+                    }
+                    Dialog::Settings(tab) => {
+                        ui.horizontal(|ui| {
+                            for (index, name) in ["Общие", "Интеграция", "Ограничения"].iter().enumerate() {
+                                ui.selectable_value(tab, index, *name);
+                            }
+                        });
+                        ui.separator();
+                        self.settings_dialog(ctx, ui, *tab);
+                        if footer(ui, "Сохранить", true).is_some() {
+                            match self.settings.save() {
+                                Ok(()) => self.notice = "Настройки сохранены".to_owned(),
+                                Err(error) => self.error(error.to_string()),
                             }
                             done = true;
                         }
                     }
-                    Dialog::Settings => self.settings_dialog(ctx, ui),
                     Dialog::Properties => {
                         done = self.properties_dialog(ctx, ui);
                     }
                     Dialog::Preview(preview) => show_preview(ui, preview),
-                    Dialog::Hash {
-                        sha256,
-                        sha512,
-                        expected,
-                        status,
-                    } => show_hash(ui, sha256, sha512, expected, status),
+                    Dialog::Hash { sha256, sha512, expected, status } => {
+                        show_hash(ui, sha256, sha512, expected, status)
+                    }
+                    Dialog::Comment(text) => {
+                        let editable = self.editable();
+                        ui.add_enabled(
+                            editable,
+                            egui::TextEdit::multiline(text).desired_rows(8).desired_width(f32::INFINITY),
+                        );
+                        if !editable {
+                            ui.weak("Комментарий можно изменить только в ZIP-архивах");
+                        }
+                        match footer(ui, "OK", editable) {
+                            Some(true) => {
+                                self.edit(ctx, ZipEdit::Comment(text.clone()));
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
+                        }
+                    }
+                    Dialog::Wizard => {
+                        ui.label("Что вы хотите сделать?");
+                        ui.add_space(6.0);
+                        if ui.add_sized([300.0, 28.0], egui::Button::new("Создать новый архив")).clicked() {
+                            self.dialog = Dialog::Create(Create::new(&self.settings, Vec::new()));
+                            done = true;
+                        }
+                        if ui.add_sized([300.0, 28.0], egui::Button::new("Открыть архив или любой файл как архив")).clicked() {
+                            done = true;
+                            self.pick_archive(ctx);
+                        }
+                    }
+                    Dialog::About => {
+                        ui.heading("ThodZIP");
+                        ui.label("Архиватор: ZIP, 7Z, TAR, GZ, BZ2, XZ, ZST — чтение и запись.");
+                        ui.label("Любой файл можно открыть как архив: SFX и EXE с вложенным архивом, ISO, CAB и др.");
+                        ui.separator();
+                        match crate::archive::external_tool() {
+                            Some(path) => ui.label(format!("7-Zip для RAR и редких форматов: {}", path.display())),
+                            None => ui.label("7-Zip не найден: RAR и редкие форматы недоступны (положите 7z.exe рядом с программой)."),
+                        };
+                        if footer(ui, "Закрыть", true).is_some() {
+                            done = true;
+                        }
+                    }
+                    Dialog::ConfirmRun(path) => {
+                        ui.label("Файл из архива может быть опасен:");
+                        ui.monospace(path.display().to_string());
+                        match footer(ui, "Запустить", true) {
+                            Some(true) => {
+                                super::launch_system(path);
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
+                        }
+                    }
                 }
             });
         if visible && !done && matches!(self.dialog, Dialog::None) {
@@ -298,72 +472,109 @@ impl App {
         }
     }
 
-    fn settings_dialog(&mut self, ctx: &Context, ui: &mut Ui) {
-        let mut zoom = self.settings.zoom;
-        let mut theme_choice = self.settings.theme;
-        ui.strong("Внешний вид");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut theme_choice, Theme::System, "Системная");
-            ui.selectable_value(&mut theme_choice, Theme::Light, "Светлая");
-            ui.selectable_value(&mut theme_choice, Theme::Dark, "Тёмная");
-        });
-        ui.add(egui::Slider::new(&mut zoom, 0.8..=1.5).text("Масштаб"));
-        if theme_choice != self.settings.theme {
-            self.settings.theme = theme_choice;
-            theme::apply(ctx, theme_choice);
-        }
-        if self.settings.zoom != zoom {
-            self.settings.zoom = zoom;
-            ctx.set_zoom_factor(zoom);
-        }
-        ui.separator();
-        ui.strong("Архивирование и распаковка");
-        ui.checkbox(
-            &mut self.settings.test_after_create,
-            "Проверять созданный архив",
-        );
-        ui.checkbox(
-            &mut self.settings.open_destination,
-            "Открывать папку после распаковки",
-        );
-        #[cfg(windows)]
-        if ui
-            .button("Выбрать ThodZIP приложением по умолчанию")
-            .clicked()
-        {
-            if let Err(error) = crate::windows_integration::defaults() {
-                self.error(format!("{error:#}"));
+    fn settings_dialog(&mut self, ctx: &Context, ui: &mut Ui, tab: usize) {
+        match tab {
+            0 => {
+                let mut zoom = self.settings.zoom;
+                let mut choice = self.settings.theme;
+                ui.strong("Внешний вид");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut choice, Theme::System, "Системная");
+                    ui.selectable_value(&mut choice, Theme::Light, "Светлая");
+                    ui.selectable_value(&mut choice, Theme::Dark, "Тёмная");
+                });
+                ui.add(egui::Slider::new(&mut zoom, 0.8..=1.6).text("Масштаб"));
+                if choice != self.settings.theme {
+                    self.settings.theme = choice;
+                    theme::apply(ctx, choice);
+                }
+                if self.settings.zoom != zoom {
+                    self.settings.zoom = zoom;
+                    ctx.set_zoom_factor(zoom);
+                }
+                ui.separator();
+                ui.strong("Архивирование и извлечение");
+                ui.checkbox(
+                    &mut self.settings.test_after_create,
+                    "Проверять созданный архив",
+                );
+                ui.checkbox(
+                    &mut self.settings.open_destination,
+                    "Открывать папку после извлечения",
+                );
             }
-        }
-        ui.separator();
-        ui.strong("Ограничения распаковки");
-        let unit = 1024 * 1024 * 1024;
-        let mut gib = self.settings.limits.bytes / unit;
-        ui.horizontal(|ui| {
-            ui.label("Максимальный объём, ГиБ");
-            if ui
-                .add(egui::DragValue::new(&mut gib).range(1..=8192))
-                .changed()
-            {
-                self.settings.limits.bytes = gib * unit;
+            1 => {
+                #[cfg(windows)]
+                {
+                    use crate::windows_integration as w;
+                    let mut result = None;
+                    ui.label("Контекстное меню Проводника и ассоциации файлов.");
+                    if ui
+                        .button("Зарегистрировать / обновить интеграцию")
+                        .clicked()
+                    {
+                        result = Some(w::register());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Меню: каскадное").clicked() {
+                            result = Some(w::set_menu_style(true));
+                        }
+                        if ui.button("Меню: обычное").clicked() {
+                            result = Some(w::set_menu_style(false));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Включить меню").clicked() {
+                            result = Some(w::set_menu_enabled(true));
+                        }
+                        if ui.button("Выключить меню").clicked() {
+                            result = Some(w::set_menu_enabled(false));
+                        }
+                    });
+                    if ui.button("Назначить программой по умолчанию").clicked()
+                    {
+                        result = Some(w::defaults());
+                    }
+                    if ui.button("Удалить интеграцию").clicked() {
+                        result = Some(w::cleanup());
+                    }
+                    match result {
+                        Some(Ok(())) => self.notice = "Готово".to_owned(),
+                        Some(Err(error)) => self.error(format!("{error:#}")),
+                        None => (),
+                    }
+                }
+                #[cfg(not(windows))]
+                ui.label("Доступно только в Windows.");
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Максимум элементов");
-            ui.add(egui::DragValue::new(&mut self.settings.limits.files).range(1..=1_000_000));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Максимальная вложенность");
-            ui.add(egui::DragValue::new(&mut self.settings.limits.depth).range(1..=128));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Максимальное отношение распаковки");
-            ui.add(egui::DragValue::new(&mut self.settings.limits.ratio).range(1..=100_000));
-        });
-        if ui.button("Сохранить").clicked() {
-            match self.settings.save() {
-                Ok(()) => self.notice = "Настройки сохранены".to_owned(),
-                Err(error) => self.error(error.to_string()),
+            _ => {
+                let unit = 1024 * 1024 * 1024;
+                let mut gib = self.settings.limits.bytes / unit;
+                ui.horizontal(|ui| {
+                    ui.label("Максимальный объём, ГиБ");
+                    if ui
+                        .add(egui::DragValue::new(&mut gib).range(1..=8192))
+                        .changed()
+                    {
+                        self.settings.limits.bytes = gib * unit;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Максимум элементов");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.limits.files).range(1..=1_000_000),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Максимальная вложенность");
+                    ui.add(egui::DragValue::new(&mut self.settings.limits.depth).range(1..=128));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Максимальное отношение распаковки");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.limits.ratio).range(1..=100_000),
+                    );
+                });
             }
         }
     }
@@ -372,17 +583,35 @@ impl App {
         let Some(open) = &self.open else {
             return true;
         };
-        ui.label(open.path.display().to_string());
-        ui.label(format!("Движок: {}", open.inventory.engine));
-        ui.label(format!(
-            "Размер архива: {}",
-            format_size(open.inventory.packed)
-        ));
-        ui.label(format!(
-            "После распаковки: {}",
-            format_size(open.inventory.total)
-        ));
+        let files = open.inventory.entries.iter().filter(|e| !e.folder).count();
+        let folders = open.inventory.entries.len() - files;
+        egui::Grid::new("info")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                let mut row = |name: &str, value: String| {
+                    ui.strong(name);
+                    ui.label(value);
+                    ui.end_row();
+                };
+                row("Файл", open.path.display().to_string());
+                row("Формат", open.inventory.engine.clone());
+                row("Размер архива", format_size(open.inventory.packed));
+                row("Объём данных", format_size(open.inventory.total));
+                row("Файлов", files.to_string());
+                row("Папок", folders.to_string());
+                row(
+                    "Шифрование",
+                    if open.inventory.entries.iter().any(|e| e.encrypted) {
+                        "есть"
+                    } else {
+                        "нет"
+                    }
+                    .to_owned(),
+                );
+            });
         if !open.inventory.comment.is_empty() {
+            ui.separator();
             ui.label("Комментарий");
             egui::ScrollArea::vertical()
                 .max_height(100.0)
@@ -393,29 +622,32 @@ impl App {
         if let Err(error) = open.inventory.validate(self.settings.limits) {
             ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
         }
+        ui.separator();
+        let path = open.path.clone();
         password(ui, &mut self.password, false);
-        if ui.button("Открыть с паролем").clicked() {
-            self.start(
-                ctx,
-                "Чтение архива",
-                Request::Open {
-                    path: open.path.clone(),
-                    password: self.password.to_string(),
-                },
-            );
-            return true;
-        }
-        if ui.button("Вычислить SHA-256 и SHA-512").clicked() {
-            self.start(
-                ctx,
-                "Вычисление контрольных сумм",
-                Request::Hash {
-                    path: open.path.clone(),
-                },
-            );
-            return true;
-        }
-        false
+        ui.horizontal(|ui| {
+            if ui.button("Открыть с паролем").clicked() {
+                self.start(
+                    ctx,
+                    "Чтение архива",
+                    Request::Open {
+                        path: path.clone(),
+                        password: self.password.to_string(),
+                    },
+                );
+                return true;
+            }
+            if ui.button("SHA-256 / SHA-512").clicked() {
+                self.start(
+                    ctx,
+                    "Вычисление контрольных сумм",
+                    Request::Hash { path: path.clone() },
+                );
+                return true;
+            }
+            false
+        })
+        .inner
     }
 
     pub(super) fn show_progress(&mut self, ctx: &Context) {
@@ -514,96 +746,202 @@ impl App {
     }
 }
 
-fn create_form(ui: &mut Ui, form: &mut Create) -> Option<CreateOptions> {
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Добавить файлы").clicked() {
-            form.sources
-                .extend(rfd::FileDialog::new().pick_files().unwrap_or_default());
-        }
-        if ui.button("Добавить папку").clicked() {
-            form.sources.extend(rfd::FileDialog::new().pick_folder());
-        }
-    });
-    egui::ScrollArea::vertical()
-        .max_height(90.0)
-        .show(ui, |ui| {
-            let mut remove = None;
-            for (index, path) in form.sources.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Удалить из списка")
-                        .clicked()
-                    {
-                        remove = Some(index);
-                    }
-                    ui.add(egui::Label::new(path.display().to_string()).truncate());
-                });
-            }
-            if let Some(index) = remove {
-                form.sources.remove(index);
-            }
-        });
-    ui.separator();
-    egui::ComboBox::from_label("Формат")
-        .selected_text(form.format.extension().to_uppercase())
-        .show_ui(ui, |ui| {
-            for format in Format::ALL {
-                ui.selectable_value(&mut form.format, format, format.extension().to_uppercase());
-            }
-        });
-    ui.horizontal_wrapped(|ui| {
-        for (level, label) in [
-            (0, "Без сжатия"),
-            (1, "Быстрое"),
-            (5, "Обычное"),
-            (9, "Максимальное"),
-        ] {
-            ui.selectable_value(&mut form.level, level, label);
-        }
-    });
-    if form.format.supports_password() {
-        password(ui, &mut form.password, form.show_password);
-        if !form.password.is_empty() {
-            ui.add(
-                egui::TextEdit::singleline(&mut *form.confirm)
-                    .password(!form.show_password)
-                    .hint_text("Подтвердить пароль"),
-            );
-            ui.checkbox(&mut form.show_password, "Показать пароль");
-            if form.format == Format::SevenZip {
-                ui.checkbox(&mut form.hide_names, "Шифровать имена файлов");
-            }
-            ui.weak("Шифрование AES-256");
-        }
-    }
+/// Ok(options) — создать; Err(true) — отмена; Err(false) — продолжать.
+fn create_form(ui: &mut Ui, form: &mut Create, dir: &Path) -> Option<Result<CreateOptions, bool>> {
     ui.horizontal(|ui| {
-        ui.label("Размер тома, МиБ (0 — один архив)");
-        ui.add(egui::DragValue::new(&mut form.volume).range(0..=1024 * 1024));
+        for (index, name) in ["Общие", "Дополнительно", "Файлы"].iter().enumerate()
+        {
+            ui.selectable_value(&mut form.tab, index, *name);
+        }
     });
-    let valid = !form.sources.is_empty()
-        && (!form.format.supports_password() || *form.password == *form.confirm);
-    if !ui.add_enabled(valid, primary("Сохранить архив")).clicked() {
-        return None;
+    ui.separator();
+    match form.tab {
+        0 => {
+            ui.label("Имя архива");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.name)
+                        .desired_width(ui.available_width() - 80.0),
+                );
+                if ui.button("Обзор…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(
+                            Path::new(&form.name)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        )
+                        .save_file()
+                {
+                    form.name = path.display().to_string();
+                }
+            });
+            ui.add_space(4.0);
+            ui.strong("Формат архива");
+            let before = (form.format, form.sfx);
+            ui.horizontal_wrapped(|ui| {
+                for format in Format::ALL {
+                    ui.selectable_value(
+                        &mut form.format,
+                        format,
+                        format.extension().to_uppercase(),
+                    );
+                }
+            });
+            if form.format != Format::Zip || form.volume != 0 {
+                form.sfx = false;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Метод сжатия");
+                egui::ComboBox::from_id_salt("level")
+                    .selected_text(
+                        LEVELS
+                            .iter()
+                            .find(|(l, _)| *l == form.level)
+                            .map_or("Обычный", |(_, n)| *n),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (level, name) in LEVELS {
+                            ui.selectable_value(&mut form.level, level, name);
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Разделить на тома, МБ");
+                ui.add(egui::DragValue::new(&mut form.volume).range(0..=1024 * 1024));
+                egui::ComboBox::from_id_salt("volume")
+                    .selected_text("Выбрать…")
+                    .show_ui(ui, |ui| {
+                        for (size, name) in VOLUMES {
+                            if ui.selectable_label(form.volume == size, name).clicked() {
+                                form.volume = size;
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            ui.strong("Параметры архивации");
+            ui.add_enabled(
+                form.format == Format::Zip && form.volume == 0,
+                egui::Checkbox::new(
+                    &mut form.sfx,
+                    "Создать SFX-архив (самораспаковывающийся .exe)",
+                ),
+            );
+            ui.checkbox(
+                &mut form.delete_after,
+                "Удалить файлы после упаковки (после успешной проверки)",
+            );
+            if (form.format, form.sfx) != before {
+                form.name = retarget(&form.name, form.format, form.sfx);
+            }
+        }
+        1 => {
+            if form.format.supports_password() {
+                ui.strong("Пароль (шифрование AES-256)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut *form.password)
+                        .password(!form.show_password)
+                        .hint_text("Введите пароль"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut *form.confirm)
+                        .password(!form.show_password)
+                        .hint_text("Повторите пароль"),
+                );
+                ui.checkbox(&mut form.show_password, "Показать пароль");
+                if form.format == Format::SevenZip {
+                    ui.checkbox(&mut form.hide_names, "Шифровать имена файлов");
+                }
+            } else {
+                ui.weak("Этот формат не поддерживает пароль. Выберите ZIP или 7Z.");
+            }
+            ui.separator();
+            ui.strong("Комментарий (ZIP)");
+            ui.add_enabled(
+                form.format == Format::Zip,
+                egui::TextEdit::multiline(&mut form.comment)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY),
+            );
+        }
+        _ => {
+            ui.horizontal(|ui| {
+                if ui.button("Добавить файлы").clicked() {
+                    form.sources
+                        .extend(rfd::FileDialog::new().pick_files().unwrap_or_default());
+                }
+                if ui.button("Добавить папку").clicked() {
+                    form.sources.extend(rfd::FileDialog::new().pick_folder());
+                }
+            });
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    let mut remove = None;
+                    for (index, path) in form.sources.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("✕").clicked() {
+                                remove = Some(index);
+                            }
+                            ui.add(egui::Label::new(path.display().to_string()).truncate());
+                        });
+                    }
+                    if let Some(index) = remove {
+                        form.sources.remove(index);
+                    }
+                });
+        }
     }
-    let extension = form.format.extension();
-    let destination = rfd::FileDialog::new()
-        .set_title("Сохранить архив")
-        .set_file_name(format!("Архив.{extension}"))
-        .save_file()?;
-    Some(CreateOptions {
-        destination,
-        sources: std::mem::take(&mut form.sources),
-        format: form.format,
-        level: form.level,
-        password: if form.format.supports_password() {
-            form.password.to_string()
-        } else {
-            String::new()
-        },
-        hide_names: form.hide_names,
-        volume_bytes: (form.volume != 0).then_some(form.volume * 1024 * 1024),
-    })
+    if !form.error.is_empty() {
+        ui.colored_label(ui.visuals().error_fg_color, &form.error);
+    }
+    let mismatch = form.format.supports_password() && *form.password != *form.confirm;
+    if mismatch {
+        ui.colored_label(ui.visuals().warn_fg_color, "Пароли не совпадают");
+    }
+    let valid = !form.sources.is_empty() && !form.name.trim().is_empty() && !mismatch;
+    match footer(ui, "OK", valid) {
+        None => None,
+        Some(false) => Some(Err(true)),
+        Some(true) => {
+            let mut destination = PathBuf::from(form.name.trim());
+            if destination
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty())
+            {
+                destination = dir.join(destination);
+            }
+            if destination.exists() {
+                form.error = format!("Файл уже существует: {}", destination.display());
+                return Some(Err(false));
+            }
+            if form.volume != 0 && form.volume < 1 {
+                return Some(Err(false));
+            }
+            form.error.clear();
+            Some(Ok(CreateOptions {
+                destination,
+                sources: std::mem::take(&mut form.sources),
+                format: form.format,
+                level: form.level,
+                password: if form.format.supports_password() {
+                    form.password.to_string()
+                } else {
+                    String::new()
+                },
+                hide_names: form.hide_names,
+                volume_bytes: (form.volume != 0).then_some(form.volume * 1024 * 1024),
+                comment: if form.format == Format::Zip {
+                    form.comment.clone()
+                } else {
+                    String::new()
+                },
+                delete_after: form.delete_after,
+                sfx: form.sfx,
+            }))
+        }
+    }
 }
 
 fn password(ui: &mut Ui, text: &mut String, show: bool) {
