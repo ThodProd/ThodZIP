@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "hubApi": 1,
   "id": "thodzip",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "platform": "win-x64",
   "mode": "standalone",
   "primaryLanguage": "Rust",
@@ -12,6 +12,10 @@
     "executable": "app/ThodZIP.exe",
     "arguments": ["--register-integrations"]
   },
+  "menu": {
+    "enable": { "executable": "app/ThodZIP.exe", "arguments": ["--enable-menu"] },
+    "disable": { "executable": "app/ThodZIP.exe", "arguments": ["--disable-menu"] }
+  },
   "cleanup": {
     "executable": "app/ThodZIP.exe",
     "arguments": ["--cleanup-integrations"]
@@ -19,7 +23,7 @@
   "actions": [
     {
       "id": "default-app",
-      "label": "Установить по умолчанию для всех форматов",
+      "label": "Сделать ThodZIP программой по умолчанию",
       "arguments": ["--default-app"],
       "waitForExit": true
     }

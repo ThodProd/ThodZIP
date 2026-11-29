@@ -40,17 +40,20 @@ impl Default for Settings {
     }
 }
 
+pub fn data_dir() -> Result<PathBuf> {
+    std::env::var_os("THODHUB_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|path| PathBuf::from(path).join("ThodHUB/Data/thodzip"))
+        })
+        .context("Не найдена папка данных ThodZIP")
+}
+
 impl Settings {
     fn path() -> Result<PathBuf> {
-        let root = std::env::var_os("THODHUB_DATA_DIR")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|path| PathBuf::from(path).join("ThodHUB/Data/thodzip"))
-            })
-            .context("Не найдена папка данных ThodZIP")?;
-        Ok(root.join("settings.json"))
+        Ok(data_dir()?.join("settings.json"))
     }
 
     pub fn load() -> Self {

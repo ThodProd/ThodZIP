@@ -29,6 +29,8 @@ fn main() {
         } else {
             let result = match flag {
                 Some("--register-integrations") => Some(windows_integration::register()),
+                Some("--enable-menu") => Some(windows_integration::set_menu_enabled(true)),
+                Some("--disable-menu") => Some(windows_integration::set_menu_enabled(false)),
                 Some("--cleanup-integrations") => Some(windows_integration::cleanup()),
                 Some("--default-app") => Some(windows_integration::defaults()),
                 Some("--new-zip") => Some(

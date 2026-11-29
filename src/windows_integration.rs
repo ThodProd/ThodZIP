@@ -13,16 +13,19 @@ const NEW_KEY: &str = r".zip\ThodZIP.Archive";
 const EXTENSION_NEW: &str = r".zip\ShellNew";
 const BACKGROUND: &str = r"Directory\Background\shell\ThodZIP.NewZip";
 const OWNER: &str = "ThodZIP.Owner";
+const EXT_OWNER: &str = "ThodZIP.ExtensionOwner";
 const GROUP: &str = "ThodHUB";
 const GROUP_MARKER: &str = "ThodHubGroup";
+const MENU_MARKER: &str = "explorer-menu.disabled";
 const PACK_VERB: &str = "ThodZIP.Pack";
 const PACK_PASSWORD_VERB: &str = "ThodZIP.PackPassword";
 const EXTRACT_VERB: &str = "ThodZIP.Extract";
 const EXTRACT_HERE_VERB: &str = "ThodZIP.ExtractHere";
 const EXTRACT_FOLDER_VERB: &str = "ThodZIP.ExtractFolder";
 const FORMATS: &[&str] = &[
-    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".iso",
-    ".cab", ".cpio", ".deb", ".rpm", ".lha", ".lzh", ".lz", ".lz4",
+    ".zip", ".zipx", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
+    ".iso", ".cab", ".cpio", ".deb", ".rpm", ".lha", ".lzh", ".lz", ".lz4", ".jar", ".apk", ".cbz",
+    ".cbr", ".cb7", ".epub", ".xpi",
 ];
 
 pub fn register() -> Result<()> {
@@ -71,7 +74,40 @@ pub fn register() -> Result<()> {
     let registered = user.create_subkey(APPLICATIONS)?.0;
     set_registration(&registered, CAPABILITIES)?;
     set_shell_new(&classes, exe)?;
-    set_context_menu(&classes, exe)?;
+    if !menu_disabled() {
+        set_context_menu(&classes, exe)?;
+    }
+    notify();
+    Ok(())
+}
+
+fn menu_disabled() -> bool {
+    crate::settings::data_dir()
+        .map(|directory| directory.join(MENU_MARKER).is_file())
+        .unwrap_or(false)
+}
+
+/// Adds or removes ThodZIP verbs in the shared «ThodHUB» Explorer cascade.
+pub fn set_menu_enabled(enabled: bool) -> Result<()> {
+    let marker = crate::settings::data_dir()?.join(MENU_MARKER);
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let (classes, _) = user.create_subkey(CLASSES)?;
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let exe = exe
+            .to_str()
+            .ok_or_else(|| io::Error::other("Не удалось прочитать путь ThodZIP"))?;
+        set_context_menu(&classes, exe)?;
+        if marker.exists() {
+            std::fs::remove_file(marker)?;
+        }
+    } else {
+        if let Some(parent) = marker.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(marker, [])?;
+        remove_context_menu(&classes)?;
+    }
     notify();
     Ok(())
 }
@@ -265,11 +301,30 @@ pub fn cleanup() -> Result<()> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     if let Some(classes) = optional(user.open_subkey_with_flags(CLASSES, KEY_READ | KEY_WRITE))? {
         for extension in FORMATS {
+            if let Some(key) =
+                optional(classes.open_subkey_with_flags(extension, KEY_READ | KEY_SET_VALUE))?
+            {
+                if key.get_value::<u32, _>(EXT_OWNER).ok() == Some(1) {
+                    if key.get_value::<String, _>("").ok().as_deref() == Some(PROG_ID) {
+                        optional(key.delete_value(""))?;
+                    }
+                    optional(key.delete_value(EXT_OWNER))?;
+                }
+            }
             if let Some(key) = optional(
                 classes
                     .open_subkey_with_flags(format!(r"{extension}\OpenWithProgids"), KEY_SET_VALUE),
             )? {
                 optional(key.delete_value(PROG_ID))?;
+            }
+            let choice_path = format!(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice"
+            );
+            if let Some(key) = optional(user.open_subkey(&choice_path))? {
+                if key.get_value::<String, _>("ProgId").ok().as_deref() == Some(PROG_ID) {
+                    drop(key);
+                    optional(user.delete_subkey_all(&choice_path))?;
+                }
             }
         }
         for key in [NEW_KEY, EXTENSION_NEW, BACKGROUND, APP_KEY, PROG_ID] {
@@ -287,6 +342,9 @@ pub fn cleanup() -> Result<()> {
         }
     }
     remove_owned(&user, CAPABILITIES)?;
+    if let Ok(directory) = crate::settings::data_dir() {
+        let _ = std::fs::remove_file(directory.join(MENU_MARKER));
+    }
     notify();
     Ok(())
 }
@@ -303,11 +361,43 @@ fn remove_owned(root: &RegKey, path: &str) -> Result<()> {
 
 pub fn defaults() -> Result<()> {
     register()?;
-    let explorer =
-        PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
-            .join("explorer.exe");
-    std::process::Command::new(explorer)
-        .arg("ms-settings:defaultapps?registeredAppUser=ThodZIP")
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let (classes, _) = user.create_subkey(CLASSES)?;
+    let mut blocked = Vec::new();
+    for extension in FORMATS {
+        let (key, _) = classes.create_subkey(extension)?;
+        key.set_value(EXT_OWNER, &1_u32)?;
+        key.set_value("", &PROG_ID)?;
+        let choice_path = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice"
+        );
+        if user.open_subkey(&choice_path).is_ok() && user.delete_subkey_all(&choice_path).is_err() {
+            blocked.push(*extension);
+        }
+        let (open_with, _) = user.create_subkey(format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\OpenWithProgids"
+        ))?;
+        open_with.set_raw_value(
+            PROG_ID,
+            &RegValue {
+                vtype: REG_NONE,
+                bytes: Vec::new(),
+            },
+        )?;
+    }
+    notify();
+    if !blocked.is_empty() {
+        open_default_apps()?;
+    }
+    Ok(())
+}
+
+fn open_default_apps() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", "ms-settings:defaultapps"])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
 }
