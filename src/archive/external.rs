@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{Check, Entry};
+use super::{Check, CreateOptions, Entry};
 
 /// Ищет 7-Zip: переменная THODZIP_7Z, папка программы, Program Files, PATH.
 pub fn tool() -> Option<PathBuf> {
@@ -48,10 +48,100 @@ pub fn tool() -> Option<PathBuf> {
     })
 }
 
+/// Rar.exe из установленного WinRAR (нужен только для СОЗДАНИЯ RAR).
+pub fn rar_tool() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "Rar.exe" } else { "rar" };
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        folders.push(parent);
+    }
+    for variable in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(root) = std::env::var_os(variable) {
+            folders.push(Path::new(&root).join("WinRAR"));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        folders.extend(std::env::split_paths(&path));
+    }
+    folders
+        .iter()
+        .map(|folder| folder.join(name))
+        .find(|path| path.is_file())
+}
+
+/// Создаёт RAR через Rar.exe. Пароль передаётся в командной строке.
+pub fn rar_create(
+    tool: &Path,
+    destination: &Path,
+    sources: &[PathBuf],
+    options: &CreateOptions,
+    comment_file: Option<&Path>,
+    check: &mut Check<'_>,
+) -> Result<()> {
+    let method = match options.level {
+        0 => "-m0",
+        1 => "-m1",
+        2..=3 => "-m2",
+        4..=5 => "-m3",
+        6..=7 => "-m4",
+        _ => "-m5",
+    };
+    let mut args: Vec<OsString> = ["a", "-cfg-", "-r", "-ep1", "-y", "-idq", method]
+        .map(OsString::from)
+        .into();
+    if !options.password.is_empty() {
+        let switch = if options.hide_names { "-hp" } else { "-p" };
+        args.push(format!("{switch}{}", options.password).into());
+    }
+    if let Some(file) = comment_file {
+        args.push("-scuc".into());
+        let mut arg = OsString::from("-z");
+        arg.push(rar_path(file));
+        args.push(arg);
+    }
+    args.push("--".into());
+    args.push(rar_path(destination));
+    args.extend(sources.iter().map(|path| rar_path(path)));
+    let done = run(tool, args, false, check)?;
+    if done.code != Some(0) {
+        bail!(
+            "Rar.exe не смог создать архив (код завершения: {:?})",
+            done.code
+        );
+    }
+    Ok(())
+}
+
+fn rar_path(path: &Path) -> OsString {
+    // Older WinRAR versions skip nested files when a source uses a verbatim path.
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}").into();
+        }
+        if let Some(drive) = text
+            .strip_prefix(r"\\?\")
+            .filter(|name| name.as_bytes().get(1) == Some(&b':'))
+        {
+            return drive.into();
+        }
+    }
+    path.as_os_str().to_owned()
+}
+
 struct Finished {
-    success: bool,
+    code: Option<i32>,
     stdout: String,
     stderr: String,
+}
+
+impl Finished {
+    fn seven_zip_ok(&self) -> bool {
+        matches!(self.code, Some(0 | 1))
+    }
 }
 
 fn run(tool: &Path, args: Vec<OsString>, capture: bool, check: &mut Check<'_>) -> Result<Finished> {
@@ -70,7 +160,9 @@ fn run(tool: &Path, args: Vec<OsString>, capture: bool, check: &mut Check<'_>) -
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().context("Не удалось запустить 7-Zip")?;
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Не удалось запустить {}", tool.display()))?;
     let drain = |stream: Option<Box<dyn Read + Send>>| {
         thread::spawn(move || {
             let mut data = Vec::new();
@@ -106,8 +198,7 @@ fn run(tool: &Path, args: Vec<OsString>, capture: bool, check: &mut Check<'_>) -
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     Ok(Finished {
-        // Код 1 у 7-Zip означает «предупреждения», данные при этом получены.
-        success: status.code().is_some_and(|code| code <= 1),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -149,7 +240,7 @@ pub fn list(
     args.push(archive.as_os_str().to_owned());
     let done = run(tool, args, true, check)?;
     let (kind, entries) = parse(&done.stdout);
-    if !done.success || (entries.is_empty() && kind.is_empty()) {
+    if !done.seven_zip_ok() || (entries.is_empty() && kind.is_empty()) {
         return Err(failure(&done));
     }
     Ok((kind, entries))
@@ -179,7 +270,7 @@ pub fn extract(
     args.push(archive.as_os_str().to_owned());
     args.extend(names.iter().map(OsString::from));
     let done = run(tool, args, false, check)?;
-    if !done.success {
+    if !done.seven_zip_ok() {
         bail!("{}", failure(&done));
     }
     Ok(())

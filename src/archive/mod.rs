@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::security::{Limits, archive_path};
 
-pub use external::tool as external_tool;
+pub use external::{rar_tool, tool as external_tool};
 pub use reader::{has_zip_tail, inventory, visit};
 pub use writer::{create, edit_zip};
 
@@ -30,10 +30,12 @@ pub enum Format {
     TarBz2,
     TarXz,
     TarZst,
+    /// Создаётся только через установленный WinRAR (Rar.exe): формат RAR закрытый.
+    Rar,
 }
 
 impl Format {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Zip,
         Self::SevenZip,
         Self::Tar,
@@ -41,6 +43,7 @@ impl Format {
         Self::TarBz2,
         Self::TarXz,
         Self::TarZst,
+        Self::Rar,
     ];
 
     pub fn extension(self) -> &'static str {
@@ -52,11 +55,12 @@ impl Format {
             Self::TarBz2 => "tar.bz2",
             Self::TarXz => "tar.xz",
             Self::TarZst => "tar.zst",
+            Self::Rar => "rar",
         }
     }
 
     pub fn supports_password(self) -> bool {
-        matches!(self, Self::Zip | Self::SevenZip)
+        matches!(self, Self::Zip | Self::SevenZip | Self::Rar)
     }
 }
 

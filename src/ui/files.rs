@@ -38,6 +38,7 @@ impl ViewRow {
     }
 }
 
+const NUM: usize = 9;
 const NAME: usize = 0;
 const SIZE: usize = 1;
 const PACKED: usize = 2;
@@ -201,11 +202,12 @@ impl App {
         let archive_mode = self.mode() == Mode::Archive;
         let editable = self.editable();
         let columns: Vec<usize> = if archive_mode {
-            vec![NAME, SIZE, PACKED, KIND, DATE]
+            vec![NUM, NAME, SIZE, PACKED, KIND, DATE]
         } else {
-            vec![NAME, SIZE, KIND, DATE]
+            vec![NUM, NAME, SIZE, KIND, DATE]
         };
         let title = |column: usize| match column {
+            NUM => "№",
             NAME => "Имя",
             SIZE => "Размер",
             PACKED => "Сжат",
@@ -228,15 +230,15 @@ impl App {
                 .striped(true)
                 .resizable(true)
                 .sense(Sense::click())
-                .auto_shrink([false, false])
-                .column(Column::remainder().at_least(200.0).clip(true));
-            for column in &columns[1..] {
-                let width = match *column {
-                    SIZE | PACKED => 84.0,
-                    KIND => 130.0,
-                    _ => 120.0,
+                .auto_shrink([false, false]);
+            for column in &columns {
+                table = match *column {
+                    NUM => table.column(Column::initial(44.0).at_least(32.0).clip(true)),
+                    NAME => table.column(Column::remainder().at_least(200.0).clip(true)),
+                    SIZE | PACKED => table.column(Column::initial(84.0).at_least(50.0).clip(true)),
+                    KIND => table.column(Column::initial(130.0).at_least(50.0).clip(true)),
+                    _ => table.column(Column::initial(120.0).at_least(50.0).clip(true)),
                 };
-                table = table.column(Column::initial(width).at_least(50.0).clip(true));
             }
             if let Some(index) = scroll {
                 table = table.scroll_to_row(index, Some(Align::Center));
@@ -256,7 +258,7 @@ impl App {
                                 egui::RichText::new(format!("{}{arrow}", title(*column))).strong(),
                             )
                             .sense(Sense::click());
-                            if ui.add(label).clicked() {
+                            if ui.add(label).clicked() && *column != NUM {
                                 sort_click = Some(*column);
                             }
                         });
@@ -269,6 +271,19 @@ impl App {
                         row.set_selected(selected.contains(&item.path));
                         for column in &columns {
                             row.col(|ui| match *column {
+                                NUM => {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if !item.up {
+                                                ui.weak(
+                                                    (index + 1 - usize::from(rows[0].up))
+                                                        .to_string(),
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
                                 NAME => {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;

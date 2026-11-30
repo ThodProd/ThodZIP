@@ -759,6 +759,50 @@ impl App {
         }
     }
 
+    /// Подсказка при перетаскивании файлов в окно.
+    fn drop_overlay(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop-overlay"),
+        ));
+        let rect = ctx.content_rect();
+        let visuals = ctx.style().visuals.clone();
+        let accent = visuals.selection.stroke.color;
+        painter.rect_filled(rect, 0.0, visuals.selection.bg_fill.gamma_multiply(0.2));
+        painter.rect_stroke(
+            rect.shrink(6.0),
+            4.0,
+            egui::Stroke::new(2.0_f32, accent),
+            egui::StrokeKind::Inside,
+        );
+        let archive_only = ctx.input(|i| {
+            matches!(i.raw.hovered_files.as_slice(), [file]
+                if file.path.as_deref().is_some_and(files::looks_like_archive))
+        });
+        let text = if archive_only {
+            "Отпустите, чтобы открыть архив"
+        } else if self.editable() {
+            "Отпустите, чтобы добавить в архив"
+        } else {
+            "Отпустите файлы, чтобы открыть или упаковать"
+        };
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(18.0),
+            visuals.text_color(),
+        );
+        let label = egui::Rect::from_center_size(rect.center(), galley.size());
+        painter.rect_filled(
+            label.expand2(egui::vec2(16.0, 10.0)),
+            8.0,
+            visuals.panel_fill,
+        );
+        painter.galley(label.min, galley, visuals.text_color());
+    }
+
     fn menu_bar(&mut self, ui: &mut Ui, can: bool, cmds: &mut Vec<Cmd>) {
         let loaded = can && self.open.is_some();
         let editable = can && self.editable();
@@ -1138,6 +1182,7 @@ impl eframe::App for App {
         if can {
             self.handle_drop(ctx);
             self.shortcuts(ctx, &mut cmds);
+            self.drop_overlay(ctx);
         }
         if self.view_dirty {
             self.rebuild_view();

@@ -51,6 +51,9 @@ fn main() {
         Some("--pack-7z") => {
             Some(shell_actions::pack_as(&paths(), "", archive::Format::SevenZip).map(|_| ()))
         }
+        Some("--pack-rar") => {
+            Some(shell_actions::pack_as(&paths(), "", archive::Format::Rar).map(|_| ()))
+        }
         Some("--extract-here") => Some(extract_all(&rest, shell_actions::Destination::Here)),
         Some("--extract-folder") => Some(extract_all(&rest, shell_actions::Destination::Folder)),
         _ => None,

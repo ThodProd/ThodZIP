@@ -51,6 +51,9 @@ pub fn create(
     progress("Список файлов", 0)?;
     let sources = sources(&options.sources, &destination, limits, progress)?;
     ensure!(!sources.is_empty(), "Выберите файлы или папки");
+    if options.format == Format::Rar {
+        return write_rar(options, &destination, progress);
+    }
     let file = NamedTempFile::new_in(parent)?;
     match options.format {
         Format::Zip => write_zip(file.reopen()?, &sources, options, progress)?,
@@ -68,6 +71,58 @@ pub fn create(
     file.persist_noclobber(&destination)
         .context("Не удалось сохранить новый архив")?;
     Ok(vec![destination])
+}
+
+fn write_rar(
+    options: &CreateOptions,
+    destination: &Path,
+    progress: &mut Progress<'_>,
+) -> Result<Vec<PathBuf>> {
+    let tool = super::external::rar_tool().context(
+        "Создание RAR возможно только при установленном WinRAR (Rar.exe): формат RAR закрытый. Выберите ZIP или 7Z.",
+    )?;
+    ensure!(
+        options.volume_bytes.is_none() && !options.sfx,
+        "Для RAR тома и SFX недоступны в ThodZIP"
+    );
+    ensure!(
+        !destination.exists(),
+        "Файл уже существует: {}",
+        destination.display()
+    );
+    let parent = destination.parent().context("Нет папки архива")?;
+    let stage = tempfile::tempdir_in(parent)?;
+    let archive = stage.path().join("archive.rar");
+    let comment = stage.path().join("comment.txt");
+    if !options.comment.is_empty() {
+        let utf16: Vec<u8> = std::iter::once(0xFEFF_u16)
+            .chain(options.comment.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&comment, utf16)?;
+    }
+    let sources: Vec<PathBuf> = options
+        .sources
+        .iter()
+        .map(|p| p.canonicalize())
+        .collect::<io::Result<_>>()?;
+    super::external::rar_create(
+        &tool,
+        &archive,
+        &sources,
+        options,
+        (!options.comment.is_empty()).then_some(comment.as_path()),
+        &mut || progress("Упаковка RAR", 0),
+    )?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&archive)?
+        .sync_all()
+        .context("Не удалось записать RAR-архив на диск")?;
+    tempfile::TempPath::try_from_path(archive)?
+        .persist_noclobber(destination)
+        .context("Не удалось сохранить новый RAR-архив")?;
+    Ok(vec![destination.to_owned()])
 }
 
 fn sources(

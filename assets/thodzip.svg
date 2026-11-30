@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="15" fill="#E7EFF9"/>
-  <path d="M15 14h11l5 5h13a5 5 0 0 1 5 5v15a5 5 0 0 1-5 5H15a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z" fill="#B2C9E5" stroke="#42638B" stroke-width="2.5"/>
-  <path d="M20 21h10l5 5h15a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H20a5 5 0 0 1-5-5V26a5 5 0 0 1 5-5z" fill="#F7FBFF" stroke="#42638B" stroke-width="2.8"/>
-  <path d="M36 27.5h10v21H36z" fill="#D0E0F4"/>
-  <path d="M41 28v12m0-9h3m-6 4h3m0 4h3" fill="none" stroke="#42638B" stroke-width="2.3" stroke-linecap="round"/>
-  <rect x="38" y="40" width="6" height="7" rx="2" fill="#82A7D6" stroke="#42638B" stroke-width="2"/>
+  <path fill="#20152E" d="M15 3h23l18 18v33a7 7 0 0 1-7 7H15a7 7 0 0 1-7-7V10a7 7 0 0 1 7-7Z"/>
+  <path fill="#FFB320" d="M15 7h21l16 16v31a3 3 0 0 1-3 3H15a3 3 0 0 1-3-3V10a3 3 0 0 1 3-3Z"/>
+  <path fill="#F47718" d="M36 7v13a3 3 0 0 0 3 3h13Z"/>
+  <path fill="#20152E" d="M23 7h12v10l5 6v26a4 4 0 0 1-4 4H24a4 4 0 0 1-4-4V11a4 4 0 0 1 3-4Z"/>
+  <path fill="#FFF5D8" d="M24 12h7v4h-7zm5 6h7v4h-7zm-5 6h7v4h-7zm5 6h7v4h-7z"/>
+  <path fill="#FFF5D8" fill-rule="evenodd" d="M26 36h8a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3Zm1 5h6v5h-6Z"/>
 </svg>

@@ -74,6 +74,7 @@ impl ExtractForm {
 
 pub(super) struct Create {
     format: Format,
+    rar_available: bool,
     level: u8,
     sources: Vec<PathBuf>,
     name: String,
@@ -107,7 +108,7 @@ pub(super) fn base_name(sources: &[PathBuf]) -> String {
 fn retarget(name: &str, format: Format, sfx: bool) -> String {
     let mut stem = name;
     for suffix in [
-        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".7z", ".tar", ".exe",
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".7z", ".rar", ".tar", ".exe",
     ] {
         if name.to_lowercase().ends_with(suffix) {
             stem = &name[..name.len() - suffix.len()];
@@ -124,6 +125,7 @@ fn retarget(name: &str, format: Format, sfx: bool) -> String {
 
 impl Create {
     pub(super) fn new(settings: &Settings, sources: Vec<PathBuf>) -> Self {
+        let rar_available = crate::archive::rar_tool().is_some();
         let parent = sources
             .first()
             .and_then(|p| p.canonicalize().ok())
@@ -135,6 +137,7 @@ impl Create {
         };
         Self {
             format: settings.default_format,
+            rar_available,
             level: settings.default_level,
             name: retarget(&name, settings.default_format, false),
             sources,
@@ -224,6 +227,17 @@ fn footer(ui: &mut Ui, ok: &str, enabled: bool) -> Option<bool> {
 }
 
 impl App {
+    fn save_settings(&self, apply_integration: bool) -> anyhow::Result<()> {
+        self.settings.save()?;
+        #[cfg(windows)]
+        if apply_integration {
+            crate::windows_integration::apply_menu_preferences(&self.settings)?;
+        }
+        #[cfg(not(windows))]
+        let _ = apply_integration;
+        Ok(())
+    }
+
     pub(super) fn show_dialog(&mut self, ctx: &Context) {
         let mut dialog = std::mem::take(&mut self.dialog);
         let heading = match &dialog {
@@ -395,10 +409,12 @@ impl App {
                         });
                         ui.separator();
                         self.settings_dialog(ctx, ui, *tab);
-                        if footer(ui, "Сохранить", true).is_some() {
-                            match self.settings.save() {
+                        if let Some(save) = footer(ui, "Сохранить", true) {
+                            if save {
+                                match self.save_settings(*tab == 1) {
                                 Ok(()) => self.notice = "Настройки сохранены".to_owned(),
                                 Err(error) => self.error(error.to_string()),
+                                }
                             }
                             done = true;
                         }
@@ -504,48 +520,81 @@ impl App {
                 );
             }
             1 => {
+                ui.strong("Форматы для «Открыть с помощью»");
+                egui::Grid::new("assoc")
+                    .num_columns(4)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        for (index, (name, _)) in
+                            crate::settings::ASSOCIATION_GROUPS.iter().enumerate()
+                        {
+                            let mut on = self.settings.associations.iter().any(|item| item == name);
+                            if ui.checkbox(&mut on, *name).changed() {
+                                self.settings.associations.retain(|item| item != name);
+                                if on {
+                                    self.settings.associations.push((*name).to_owned());
+                                }
+                            }
+                            if index % 4 == 3 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Выбрать все").clicked() {
+                        self.settings.associations = crate::settings::ASSOCIATION_GROUPS
+                            .iter()
+                            .map(|(name, _)| (*name).to_owned())
+                            .collect();
+                    }
+                    if ui.button("Снять все").clicked() {
+                        self.settings.associations.clear();
+                    }
+                });
+                ui.label("Пользовательские расширения (через пробел или запятую)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.custom_extensions)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                ui.strong("Интеграция с оболочкой ОС");
+                ui.checkbox(
+                    &mut self.settings.shell_menu,
+                    "Показывать команды ThodZIP в Проводнике",
+                );
+                ui.checkbox(
+                    &mut self.settings.cascade_menu,
+                    "Вложенные контекстные меню",
+                );
+                ui.checkbox(&mut self.settings.menu_icons, "Значки в контекстных меню");
                 #[cfg(windows)]
                 {
-                    use crate::windows_integration as w;
-                    let mut result = None;
-                    ui.label("Контекстное меню Проводника и ассоциации файлов.");
-                    if ui
-                        .button("Зарегистрировать / обновить интеграцию")
-                        .clicked()
-                    {
-                        result = Some(w::register());
-                    }
                     ui.horizontal(|ui| {
-                        if ui.button("Меню: каскадное").clicked() {
-                            result = Some(w::set_menu_style(true));
+                        let mut result = None;
+                        if ui.add(primary("Применить в системе")).clicked() {
+                            result = Some(self.save_settings(true));
                         }
-                        if ui.button("Меню: обычное").clicked() {
-                            result = Some(w::set_menu_style(false));
+                        if ui.button("Приложения по умолчанию").clicked() {
+                            result =
+                                Some(self.save_settings(true).and_then(|()| {
+                                    crate::windows_integration::open_default_apps()
+                                }));
+                        }
+                        if ui.button("Удалить интеграцию").clicked() {
+                            result = Some(crate::windows_integration::cleanup());
+                        }
+                        match result {
+                            Some(Ok(())) => self.notice = "Интеграция обновлена".to_owned(),
+                            Some(Err(error)) => self.error(format!("{error:#}")),
+                            None => (),
                         }
                     });
-                    ui.horizontal(|ui| {
-                        if ui.button("Включить меню").clicked() {
-                            result = Some(w::set_menu_enabled(true));
-                        }
-                        if ui.button("Выключить меню").clicked() {
-                            result = Some(w::set_menu_enabled(false));
-                        }
-                    });
-                    if ui.button("Назначить программой по умолчанию").clicked()
-                    {
-                        result = Some(w::defaults());
-                    }
-                    if ui.button("Удалить интеграцию").clicked() {
-                        result = Some(w::cleanup());
-                    }
-                    match result {
-                        Some(Ok(())) => self.notice = "Готово".to_owned(),
-                        Some(Err(error)) => self.error(format!("{error:#}")),
-                        None => (),
-                    }
+                    ui.weak(
+                        "Программу по умолчанию для каждого формата выбирают в настройках Windows.",
+                    );
                 }
                 #[cfg(not(windows))]
-                ui.label("Доступно только в Windows.");
+                ui.label("Применение в системе доступно только в Windows.");
             }
             _ => {
                 let unit = 1024 * 1024 * 1024;
@@ -788,6 +837,12 @@ fn create_form(ui: &mut Ui, form: &mut Create, dir: &Path) -> Option<Result<Crea
                     );
                 }
             });
+            if form.format == Format::Rar {
+                form.volume = 0;
+                if !form.rar_available {
+                    ui.weak("Для создания RAR нужен WinRAR с Rar.exe.");
+                }
+            }
             if form.format != Format::Zip || form.volume != 0 {
                 form.sfx = false;
             }
@@ -806,18 +861,20 @@ fn create_form(ui: &mut Ui, form: &mut Create, dir: &Path) -> Option<Result<Crea
                         }
                     });
             });
-            ui.horizontal(|ui| {
-                ui.label("Разделить на тома, МБ");
-                ui.add(egui::DragValue::new(&mut form.volume).range(0..=1024 * 1024));
-                egui::ComboBox::from_id_salt("volume")
-                    .selected_text("Выбрать…")
-                    .show_ui(ui, |ui| {
-                        for (size, name) in VOLUMES {
-                            if ui.selectable_label(form.volume == size, name).clicked() {
-                                form.volume = size;
+            ui.add_enabled_ui(form.format != Format::Rar, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Разделить на тома, МБ");
+                    ui.add(egui::DragValue::new(&mut form.volume).range(0..=1024 * 1024));
+                    egui::ComboBox::from_id_salt("volume")
+                        .selected_text("Выбрать…")
+                        .show_ui(ui, |ui| {
+                            for (size, name) in VOLUMES {
+                                if ui.selectable_label(form.volume == size, name).clicked() {
+                                    form.volume = size;
+                                }
                             }
-                        }
-                    });
+                        });
+                })
             });
             ui.separator();
             ui.strong("Параметры архивации");
@@ -850,16 +907,16 @@ fn create_form(ui: &mut Ui, form: &mut Create, dir: &Path) -> Option<Result<Crea
                         .hint_text("Повторите пароль"),
                 );
                 ui.checkbox(&mut form.show_password, "Показать пароль");
-                if form.format == Format::SevenZip {
+                if matches!(form.format, Format::SevenZip | Format::Rar) {
                     ui.checkbox(&mut form.hide_names, "Шифровать имена файлов");
                 }
             } else {
-                ui.weak("Этот формат не поддерживает пароль. Выберите ZIP или 7Z.");
+                ui.weak("Для упаковки с паролем выберите ZIP, 7Z или RAR.");
             }
             ui.separator();
-            ui.strong("Комментарий (ZIP)");
+            ui.strong("Комментарий");
             ui.add_enabled(
-                form.format == Format::Zip,
+                matches!(form.format, Format::Zip | Format::Rar),
                 egui::TextEdit::multiline(&mut form.comment)
                     .desired_rows(5)
                     .desired_width(f32::INFINITY),
@@ -900,7 +957,10 @@ fn create_form(ui: &mut Ui, form: &mut Create, dir: &Path) -> Option<Result<Crea
     if mismatch {
         ui.colored_label(ui.visuals().warn_fg_color, "Пароли не совпадают");
     }
-    let valid = !form.sources.is_empty() && !form.name.trim().is_empty() && !mismatch;
+    let valid = !form.sources.is_empty()
+        && !form.name.trim().is_empty()
+        && !mismatch
+        && (form.format != Format::Rar || form.rar_available);
     match footer(ui, "OK", valid) {
         None => None,
         Some(false) => Some(Err(true)),
@@ -932,7 +992,7 @@ fn create_form(ui: &mut Ui, form: &mut Create, dir: &Path) -> Option<Result<Crea
                 },
                 hide_names: form.hide_names,
                 volume_bytes: (form.volume != 0).then_some(form.volume * 1024 * 1024),
-                comment: if form.format == Format::Zip {
+                comment: if matches!(form.format, Format::Zip | Format::Rar) {
                     form.comment.clone()
                 } else {
                     String::new()

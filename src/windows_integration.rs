@@ -4,42 +4,41 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, ensure};
 use winreg::{RegKey, RegValue, enums::*};
 
+use crate::settings::{CASCADE_MENU_MARKER, MENU_DISABLED_MARKER, Settings};
+
 const CLASSES: &str = r"Software\Classes";
 const APPLICATIONS: &str = r"Software\RegisteredApplications";
 const CAPABILITIES: &str = r"Software\ThodZIP\Capabilities";
 const PROG_ID: &str = "ThodZIP.Archive";
 const APP_KEY: &str = r"Applications\ThodZIP.exe";
-const NEW_KEY: &str = r".zip\ThodZIP.Archive";
-const EXTENSION_NEW: &str = r".zip\ShellNew";
 const BACKGROUND: &str = r"Directory\Background\shell\ThodHUB.ThodZIP.NewZip";
 const OLD_BACKGROUND: &str = r"Directory\Background\shell\ThodZIP.NewZip";
 const OWNER: &str = "ThodZIP.Owner";
 const EXT_OWNER: &str = "ThodZIP.ExtensionOwner";
 const GROUP_MARKER: &str = "ThodHubGroup";
 const OLD_GROUP: &str = "ThodHUB";
-const MENU_MARKER: &str = "explorer-menu.disabled";
 const PACK_VERB: &str = "ThodHUB.ThodZIP.Pack";
 const PACK_PASSWORD_VERB: &str = "ThodHUB.ThodZIP.PackPassword";
 const EXTRACT_VERB: &str = "ThodHUB.ThodZIP.Extract";
 const OLD_PACK_VERB: &str = "ThodZIP.Pack";
 const OLD_PACK_PASSWORD_VERB: &str = "ThodZIP.PackPassword";
 const OLD_EXTRACT_VERB: &str = "ThodZIP.Extract";
-const FORMATS: &[&str] = &[
-    ".zip", ".zipx", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst",
-    ".iso", ".cab", ".cpio", ".deb", ".rpm", ".lha", ".lzh", ".lz", ".lz4", ".jar", ".apk", ".cbz",
-    ".cbr", ".cb7", ".epub", ".xpi",
-];
-
 pub fn register() -> Result<()> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let exe = std::env::current_exe()?;
     let exe = exe
         .to_str()
         .ok_or_else(|| io::Error::other("Не удалось прочитать путь ThodZIP"))?;
+    register_at(&user, exe, &Settings::load())?;
+    notify();
+    Ok(())
+}
+
+fn register_at(user: &RegKey, exe: &str, settings: &Settings) -> Result<()> {
     let (classes, _) = user.create_subkey(CLASSES)?;
 
     let prog = owned(&classes, PROG_ID)?;
-    prog.set_value("", &"ZIP-архив ThodZIP")?;
+    prog.set_value("", &"Архив ThodZIP")?;
     prog.set_value("AllowSilentDefaultTakeOver", &"")?;
     prog.create_subkey("DefaultIcon")?
         .0
@@ -51,7 +50,7 @@ pub fn register() -> Result<()> {
     command(&app, "open", &format!("\"{exe}\" \"%1\""))?;
     let supported = app.create_subkey("SupportedTypes")?.0;
 
-    let capabilities = owned(&user, CAPABILITIES)?;
+    let capabilities = owned(user, CAPABILITIES)?;
     capabilities.set_value("ApplicationName", &"ThodZIP")?;
     capabilities.set_value(
         "ApplicationDescription",
@@ -59,7 +58,15 @@ pub fn register() -> Result<()> {
     )?;
     capabilities.set_value("ApplicationIcon", &format!("\"{exe}\",0"))?;
     let associations = capabilities.create_subkey("FileAssociations")?.0;
-    for extension in FORMATS {
+    let selected = settings.associated_extensions();
+    for extension in registered_extensions(&supported)? {
+        if !selected.contains(&extension) {
+            remove_extension_registration(&classes, &extension)?;
+            optional(supported.delete_value(&extension))?;
+            optional(associations.delete_value(&extension))?;
+        }
+    }
+    for extension in &selected {
         let open_with = classes
             .create_subkey(format!(r"{extension}\OpenWithProgids"))?
             .0;
@@ -75,43 +82,45 @@ pub fn register() -> Result<()> {
     }
     let registered = user.create_subkey(APPLICATIONS)?.0;
     set_registration(&registered, CAPABILITIES)?;
-    set_shell_new(&classes, exe)?;
+    set_shell_new(&classes, exe, settings.menu_icons)?;
     remove_context_menu(&classes)?;
-    if !menu_disabled() {
-        set_context_menu(&classes, exe, menu_cascade())?;
+    if settings.shell_menu {
+        set_context_menu(&classes, exe, settings)?;
     }
-    notify();
     Ok(())
 }
 
-fn menu_disabled() -> bool {
-    crate::settings::data_dir()
-        .map(|directory| directory.join(MENU_MARKER).is_file())
-        .unwrap_or(false)
+pub fn apply_menu_preferences(settings: &Settings) -> Result<()> {
+    set_marker(CASCADE_MENU_MARKER, settings.cascade_menu)?;
+    set_marker(MENU_DISABLED_MARKER, !settings.shell_menu)?;
+    register()
 }
 
-/// Adds or removes ThodZIP verbs in Explorer.
+fn set_marker(name: &str, present: bool) -> Result<()> {
+    let marker = crate::settings::data_dir()?.join(name);
+    if present {
+        if let Some(parent) = marker.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(marker, [])?;
+    } else {
+        optional(std::fs::remove_file(marker))?;
+    }
+    Ok(())
+}
+
 pub fn set_menu_enabled(enabled: bool) -> Result<()> {
-    let marker = crate::settings::data_dir()?.join(MENU_MARKER);
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let (classes, _) = user.create_subkey(CLASSES)?;
+    remove_context_menu(&classes)?;
     if enabled {
         let exe = std::env::current_exe()?;
         let exe = exe
             .to_str()
             .ok_or_else(|| io::Error::other("Не удалось прочитать путь ThodZIP"))?;
-        remove_context_menu(&classes)?;
-        set_context_menu(&classes, exe, menu_cascade())?;
-        if marker.exists() {
-            std::fs::remove_file(marker)?;
-        }
-    } else {
-        if let Some(parent) = marker.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(marker, [])?;
-        remove_context_menu(&classes)?;
+        set_context_menu(&classes, exe, &Settings::load())?;
     }
+    set_marker(MENU_DISABLED_MARKER, !enabled)?;
     notify();
     Ok(())
 }
@@ -202,62 +211,60 @@ const VERBS: &[Verb] = &[
         multi: "Player",
         separator: false,
     },
+    Verb {
+        id: "33AddRar",
+        label: "Добавить в RAR",
+        flag: "--pack-rar",
+        archives: false,
+        folders: true,
+        multi: "Player",
+        separator: false,
+    },
 ];
 
 const FLAT_PREFIX: &str = "ThodHUB.ThodZIP.";
 const MENU_PARENT: &str = "ThodHUB.ThodZIP.Menu";
-const CASCADE_MARKER: &str = "explorer-menu.cascade";
 
-fn applies_to() -> String {
-    FORMATS
+fn applies_to(settings: &Settings) -> String {
+    let mut extensions = settings.known_extensions();
+    extensions.extend([".exe", ".msi", ".vhdx", ".001"].map(str::to_owned));
+    extensions.sort_unstable();
+    extensions.dedup();
+    extensions
         .iter()
-        .map(|extension| format!("System.FileExtension:=\"{extension}\""))
+        .map(|extension| format!(r#"System.FileExtension:="{extension}""#))
         .collect::<Vec<_>>()
         .join(" OR ")
 }
 
-fn menu_cascade() -> bool {
-    crate::settings::data_dir()
-        .map(|directory| directory.join(CASCADE_MARKER).is_file())
-        .unwrap_or(false)
-}
-
-/// Переключает вид меню Проводника: одним каскадом «ThodZIP» или отдельными пунктами.
 pub fn set_menu_style(cascade: bool) -> Result<()> {
-    let marker = crate::settings::data_dir()?.join(CASCADE_MARKER);
-    if cascade {
-        if let Some(parent) = marker.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&marker, [])?;
-    } else if marker.exists() {
-        std::fs::remove_file(&marker)?;
+    set_marker(CASCADE_MENU_MARKER, cascade)?;
+    if Settings::load().shell_menu {
+        set_menu_enabled(true)?;
     }
-    if !menu_disabled() {
-        let user = RegKey::predef(HKEY_CURRENT_USER);
-        let (classes, _) = user.create_subkey(CLASSES)?;
-        let exe = std::env::current_exe()?;
-        let exe = exe
-            .to_str()
-            .ok_or_else(|| io::Error::other("Не удалось прочитать путь ThodZIP"))?;
-        remove_context_menu(&classes)?;
-        set_context_menu(&classes, exe, cascade)?;
-    }
-    notify();
     Ok(())
 }
 
-fn write_verb(parent: &RegKey, key: &str, verb: &Verb, exe: &str, icon: &str) -> Result<()> {
+fn write_verb(
+    parent: &RegKey,
+    key: &str,
+    verb: &Verb,
+    exe: &str,
+    icon: Option<&str>,
+    applies_to: &str,
+) -> Result<()> {
     let item = owned(parent, key)?;
     item.set_value(GROUP_MARKER, &1_u32)?;
     item.set_value("MUIVerb", &verb.label)?;
-    item.set_value("Icon", &icon)?;
+    if let Some(icon) = icon {
+        item.set_value("Icon", &icon)?;
+    }
     item.set_value("MultiSelectModel", &verb.multi)?;
     if verb.separator {
         item.set_value("CommandFlags", &0x20_u32)?;
     }
     if verb.archives {
-        item.set_value("AppliesTo", &applies_to())?;
+        item.set_value("AppliesTo", &applies_to)?;
     }
     item.create_subkey("command")?
         .0
@@ -266,20 +273,27 @@ fn write_verb(parent: &RegKey, key: &str, verb: &Verb, exe: &str, icon: &str) ->
 }
 
 /// Добавляет пункты ThodZIP в контекстное меню Проводника.
-fn set_context_menu(classes: &RegKey, exe: &str, cascade: bool) -> Result<()> {
+fn set_context_menu(classes: &RegKey, exe: &str, settings: &Settings) -> Result<()> {
     let icon = format!("\"{exe}\",0");
+    let icon = settings.menu_icons.then_some(icon.as_str());
+    let applies_to = applies_to(settings);
+    let can_pack_rar = crate::archive::rar_tool().is_some();
     for class in ["*", "Directory"] {
         let shell = classes.create_subkey(format!(r"{class}\shell"))?.0;
-        let verbs = VERBS.iter().filter(|verb| class == "*" || verb.folders);
-        if cascade {
+        let verbs = VERBS.iter().filter(|verb| {
+            (class == "*" || verb.folders) && (verb.flag != "--pack-rar" || can_pack_rar)
+        });
+        if settings.cascade_menu {
             let parent = owned(&shell, MENU_PARENT)?;
             parent.set_value(GROUP_MARKER, &1_u32)?;
             parent.set_value("MUIVerb", &"ThodZIP")?;
             parent.set_value("SubCommands", &"")?;
-            parent.set_value("Icon", &icon)?;
+            if let Some(icon) = icon {
+                parent.set_value("Icon", &icon)?;
+            }
             let nested = parent.create_subkey("shell")?.0;
             for verb in verbs {
-                write_verb(&nested, verb.id, verb, exe, &icon)?;
+                write_verb(&nested, verb.id, verb, exe, icon, &applies_to)?;
             }
         } else {
             for verb in verbs {
@@ -288,7 +302,8 @@ fn set_context_menu(classes: &RegKey, exe: &str, cascade: bool) -> Result<()> {
                     &format!("{FLAT_PREFIX}{}", verb.id),
                     verb,
                     exe,
-                    &icon,
+                    icon,
+                    &applies_to,
                 )?;
             }
         }
@@ -339,21 +354,56 @@ fn remove_group_if_empty(classes: &RegKey, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn set_shell_new(classes: &RegKey, exe: &str) -> Result<()> {
-    let handler = owned(classes, NEW_KEY)?;
-    let key = handler.create_subkey("ShellNew")?.0;
-    set_empty_zip(&key, exe)?;
-    let per_user = optional(classes.open_subkey(EXTENSION_NEW))?;
-    if per_user
-        .as_ref()
-        .is_none_or(|key| key.get_value::<u32, _>(OWNER).ok() == Some(1))
-    {
-        set_empty_zip(&owned(classes, EXTENSION_NEW)?, exe)?;
+/// Пустые архивы для пункта «Создать» в Проводнике.
+fn empty_archive(extension: &str) -> Vec<u8> {
+    match extension {
+        // The next header contains just kHeader and kEnd.
+        ".7z" => b"7z\xBC\xAF\x27\x1C\x00\x04\x08\xA8\x34\xB8\
+                   \x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\
+                   \x00\x00\x00\x00\xBE\x23\xC2\x58\x01\x00"
+            .to_vec(),
+        ".rar" => {
+            let mut bytes = b"Rar!\x1A\x07\x00".to_vec();
+            bytes.extend([0xCF, 0x90, 0x73, 0, 0, 0x0D, 0, 0, 0, 0, 0, 0, 0]);
+            bytes.extend([0xC4, 0x3D, 0x7B, 0, 0x40, 0x07, 0]);
+            bytes
+        }
+        _ => {
+            let mut bytes = vec![b'P', b'K', 5, 6];
+            bytes.resize(22, 0);
+            bytes
+        }
+    }
+}
+
+const NEW_TYPES: [(&str, &str); 3] = [
+    (".zip", "ZIP-архив ThodZIP"),
+    (".7z", "7Z-архив ThodZIP"),
+    (".rar", "RAR-архив ThodZIP"),
+];
+
+fn set_shell_new(classes: &RegKey, exe: &str, show_icon: bool) -> Result<()> {
+    for (extension, title) in NEW_TYPES {
+        let handler = owned(classes, &format!(r"{extension}\ThodZIP.Archive"))?;
+        let key = handler.create_subkey("ShellNew")?.0;
+        set_empty(&key, extension, title, exe)?;
+        let path = format!(r"{extension}\ShellNew");
+        let per_user = optional(classes.open_subkey(&path))?;
+        if per_user
+            .as_ref()
+            .is_none_or(|key| key.get_value::<u32, _>(OWNER).ok() == Some(1))
+        {
+            set_empty(&owned(classes, &path)?, extension, title, exe)?;
+        }
     }
     let fallback = owned(classes, BACKGROUND)?;
     fallback.set_value(GROUP_MARKER, &1_u32)?;
     fallback.set_value("MUIVerb", &"Создать ZIP-архив ThodZIP")?;
-    fallback.set_value("Icon", &format!("\"{exe}\",0"))?;
+    if show_icon {
+        fallback.set_value("Icon", &format!("\"{exe}\",0"))?;
+    } else {
+        optional(fallback.delete_value("Icon"))?;
+    }
     fallback
         .create_subkey("command")?
         .0
@@ -362,17 +412,15 @@ fn set_shell_new(classes: &RegKey, exe: &str) -> Result<()> {
     Ok(())
 }
 
-fn set_empty_zip(key: &RegKey, exe: &str) -> Result<()> {
-    let mut bytes = vec![b'P', b'K', 5, 6];
-    bytes.resize(22, 0);
+fn set_empty(key: &RegKey, extension: &str, title: &str, exe: &str) -> Result<()> {
     key.set_raw_value(
         "Data",
         &RegValue {
             vtype: REG_BINARY,
-            bytes,
+            bytes: empty_archive(extension),
         },
     )?;
-    key.set_value("ItemName", &"ZIP-архив ThodZIP")?;
+    key.set_value("ItemName", &title)?;
     key.set_value("IconPath", &format!("\"{exe}\",0"))?;
     Ok(())
 }
@@ -416,27 +464,31 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 pub fn cleanup() -> Result<()> {
-    let user = RegKey::predef(HKEY_CURRENT_USER);
+    cleanup_at(&RegKey::predef(HKEY_CURRENT_USER))?;
+    notify();
+    Ok(())
+}
+
+fn cleanup_at(user: &RegKey) -> Result<()> {
     if let Some(classes) = optional(user.open_subkey_with_flags(CLASSES, KEY_READ | KEY_WRITE))? {
-        for extension in FORMATS {
-            if let Some(key) =
-                optional(classes.open_subkey_with_flags(extension, KEY_READ | KEY_SET_VALUE))?
-            {
-                if key.get_value::<u32, _>(EXT_OWNER).ok() == Some(1) {
-                    if key.get_value::<String, _>("").ok().as_deref() == Some(PROG_ID) {
-                        optional(key.delete_value(""))?;
-                    }
-                    optional(key.delete_value(EXT_OWNER))?;
+        let mut extensions = Settings::default().known_extensions();
+        if let Some(app) = optional(classes.open_subkey(APP_KEY))? {
+            if app.get_value::<u32, _>(OWNER).ok() == Some(1) {
+                if let Some(supported) = optional(app.open_subkey("SupportedTypes"))? {
+                    extensions.extend(registered_extensions(&supported)?);
                 }
             }
-            if let Some(key) = optional(
-                classes
-                    .open_subkey_with_flags(format!(r"{extension}\OpenWithProgids"), KEY_SET_VALUE),
-            )? {
-                optional(key.delete_value(PROG_ID))?;
-            }
         }
-        for key in [NEW_KEY, EXTENSION_NEW, BACKGROUND, APP_KEY, PROG_ID] {
+        extensions.sort_unstable();
+        extensions.dedup();
+        for extension in extensions {
+            remove_extension_registration(&classes, &extension)?;
+        }
+        for (extension, _) in NEW_TYPES {
+            remove_owned(&classes, &format!(r"{extension}\{PROG_ID}"))?;
+            remove_owned(&classes, &format!(r"{extension}\ShellNew"))?;
+        }
+        for key in [BACKGROUND, OLD_BACKGROUND, APP_KEY, PROG_ID] {
             remove_owned(&classes, key)?;
         }
         remove_context_menu(&classes)?;
@@ -450,8 +502,39 @@ pub fn cleanup() -> Result<()> {
             optional(registered.delete_value("ThodZIP"))?;
         }
     }
-    remove_owned(&user, CAPABILITIES)?;
-    notify();
+    remove_owned(user, CAPABILITIES)?;
+    Ok(())
+}
+
+fn registered_extensions(supported: &RegKey) -> io::Result<Vec<String>> {
+    let mut extensions = Vec::new();
+    for value in supported.enum_values() {
+        let (name, _) = value?;
+        if name.strip_prefix('.').is_some_and(|ext| {
+            !ext.is_empty() && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) {
+            extensions.push(name);
+        }
+    }
+    Ok(extensions)
+}
+
+fn remove_extension_registration(classes: &RegKey, extension: &str) -> io::Result<()> {
+    if let Some(key) =
+        optional(classes.open_subkey_with_flags(extension, KEY_READ | KEY_SET_VALUE))?
+    {
+        if key.get_value::<u32, _>(EXT_OWNER).ok() == Some(1) {
+            if key.get_value::<String, _>("").ok().as_deref() == Some(PROG_ID) {
+                optional(key.delete_value(""))?;
+            }
+            optional(key.delete_value(EXT_OWNER))?;
+        }
+    }
+    if let Some(key) = optional(
+        classes.open_subkey_with_flags(format!(r"{extension}\OpenWithProgids"), KEY_SET_VALUE),
+    )? {
+        optional(key.delete_value(PROG_ID))?;
+    }
     Ok(())
 }
 
@@ -470,7 +553,7 @@ pub fn defaults() -> Result<()> {
     open_default_apps()
 }
 
-fn open_default_apps() -> Result<()> {
+pub(super) fn open_default_apps() -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("cmd")
@@ -546,7 +629,7 @@ mod tests {
             shell.create_subkey(r"ThodHUB\shell\OtherApp")?;
 
             remove_context_menu(&classes)?;
-            set_context_menu(&classes, r"C:\ThodZIP\ThodZIP.exe", false)?;
+            set_context_menu(&classes, r"C:\ThodZIP\ThodZIP.exe", &Settings::default())?;
             ensure!(optional(shell.open_subkey(PACK_VERB))?.is_none());
             let command = shell.open_subkey(r"ThodHUB.ThodZIP.23Test\command")?;
             ensure!(
@@ -554,9 +637,19 @@ mod tests {
             );
 
             remove_context_menu(&classes)?;
-            set_context_menu(&classes, r"C:\ThodZIP\ThodZIP.exe", true)?;
+            set_context_menu(
+                &classes,
+                r"C:\ThodZIP\ThodZIP.exe",
+                &Settings {
+                    cascade_menu: true,
+                    menu_icons: false,
+                    ..Settings::default()
+                },
+            )?;
             ensure!(optional(shell.open_subkey("ThodHUB.ThodZIP.23Test"))?.is_none());
-            shell.open_subkey(r"ThodHUB.ThodZIP.Menu\shell\23Test\command")?;
+            let test = shell.open_subkey(r"ThodHUB.ThodZIP.Menu\shell\23Test")?;
+            ensure!(optional(test.get_value::<String, _>("Icon"))?.is_none());
+            test.open_subkey("command")?;
 
             remove_context_menu(&classes)?;
             ensure!(optional(shell.open_subkey(MENU_PARENT))?.is_none());
@@ -564,6 +657,62 @@ mod tests {
             Ok(())
         })();
         drop(classes);
+        let cleanup = user.delete_subkey_all(&path);
+        result?;
+        Ok(cleanup?)
+    }
+
+    #[test]
+    fn refreshes_custom_associations_and_cleans_up_owned_registrations() -> Result<()> {
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let scratch = tempfile::tempdir()?;
+        let path = format!(
+            r"Software\ThodZIP.Tests\{}",
+            scratch
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+        let (test_user, _) = user.create_subkey(&path)?;
+        let result = (|| -> Result<()> {
+            let mut settings = Settings {
+                associations: vec!["ZIP".to_owned()],
+                custom_extensions: "THODTEST, .thodtest".to_owned(),
+                shell_menu: false,
+                ..Settings::default()
+            };
+            let exe = r"C:\ThodHUB\Apps\thodzip\1.1.4\ThodZIP.exe";
+            register_at(&test_user, exe, &settings)?;
+            let classes = test_user.open_subkey_with_flags(CLASSES, KEY_READ | KEY_WRITE)?;
+            let application = classes.open_subkey(format!(r"{APP_KEY}\shell\open\command"))?;
+            ensure!(application.get_value::<String, _>("")? == format!("\"{exe}\" \"%1\""));
+
+            let key = classes
+                .open_subkey_with_flags(r".thodtest\OpenWithProgids", KEY_READ | KEY_WRITE)?;
+            ensure!(key.get_raw_value(PROG_ID)?.vtype == REG_NONE);
+            key.set_value("OtherApp", &"keep")?;
+            settings.custom_extensions.clear();
+            register_at(&test_user, exe, &settings)?;
+            ensure!(optional(key.get_raw_value(PROG_ID))?.is_none());
+            ensure!(key.get_value::<String, _>("OtherApp")? == "keep");
+
+            let empty_dir = tempfile::tempdir()?;
+            for (extension, _) in NEW_TYPES {
+                let shell_new = classes.open_subkey(format!(r"{extension}\{PROG_ID}\ShellNew"))?;
+                let file = empty_dir.path().join(format!("empty{extension}"));
+                std::fs::write(&file, shell_new.get_raw_value("Data")?.bytes)?;
+                let inventory =
+                    crate::archive::inventory(&file, "", settings.limits, &mut || Ok(()))?;
+                ensure!(inventory.entries.is_empty());
+            }
+            cleanup_at(&test_user)?;
+            ensure!(optional(classes.open_subkey(APP_KEY))?.is_none());
+            ensure!(optional(classes.open_subkey(r".7z\ShellNew"))?.is_none());
+            ensure!(key.get_value::<String, _>("OtherApp")? == "keep");
+            Ok(())
+        })();
+        drop(test_user);
         let cleanup = user.delete_subkey_all(&path);
         result?;
         Ok(cleanup?)
