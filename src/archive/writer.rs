@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 use zip::{AesMode, CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use super::{CreateOptions, Format, Progress, ZipEdit, buffered_file, is_selected};
+use super::{CreateOptions, Format, Progress, Selection, ZipEdit, buffered_file};
 use crate::security::{Limits, archive_path, is_redirect};
 
 struct Source {
@@ -291,10 +291,18 @@ pub fn edit_zip(
             }
             replaced.insert(input.name.to_lowercase());
         }
-        ensure!(
-            !before.entries.iter().any(|entry| entry.encrypted) || !password.is_empty(),
-            "Укажите пароль, чтобы добавить файлы в зашифрованный архив"
-        );
+        if let Some(entry) = before
+            .entries
+            .iter()
+            .filter(|entry| entry.encrypted && !entry.folder)
+            .min_by_key(|entry| entry.size)
+        {
+            ensure!(
+                !password.is_empty(),
+                "Укажите пароль, чтобы добавить файлы в зашифрованный архив"
+            );
+            verify_zip_password(path, password, &entry.name, limits, progress)?;
+        }
     }
     let rename = if let ZipEdit::Rename { from, name } = edit {
         let base = archive_path(name, 1)?;
@@ -317,10 +325,16 @@ pub fn edit_zip(
     };
     output.set_raw_comment(comment.into_boxed_slice())?;
     let mut seen = std::collections::HashMap::new();
+    let remove = match edit {
+        ZipEdit::Remove(items) if !items.is_empty() => Some(Selection::new(items)),
+        _ => None,
+    };
     for index in 0..input.len() {
         let entry = input.by_index_raw(index)?;
         let name = archive_path(&entry.name()?, limits.depth)?;
-        if matches!(edit, ZipEdit::Remove(items) if !items.is_empty() && is_selected(&name, items))
+        if remove
+            .as_ref()
+            .is_some_and(|selection| selection.contains(&name))
         {
             continue;
         }
@@ -387,6 +401,28 @@ pub fn edit_zip(
     file.persist(path)
         .context("Не удалось сохранить изменения")?;
     Ok(())
+}
+
+fn verify_zip_password(
+    path: &Path,
+    password: &str,
+    name: &str,
+    limits: Limits,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
+    let selected = [name.to_owned()];
+    super::visit(
+        path,
+        password,
+        &selected,
+        limits,
+        &mut || progress(name, 0),
+        &mut |_, reader| {
+            io::copy(reader, &mut io::sink())?;
+            Ok(())
+        },
+    )
+    .context("Не удалось проверить пароль ZIP")
 }
 
 fn write_7z(

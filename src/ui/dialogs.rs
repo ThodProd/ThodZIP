@@ -33,6 +33,11 @@ pub(super) enum Dialog {
     Create(Create),
     Unlock(PathBuf),
     TestPassword,
+    TransferPassword {
+        edit: Option<ZipEdit>,
+        input: Zeroizing<String>,
+    },
+    ConfirmDrop(Option<ZipEdit>),
     Remove(Vec<String>),
     Rename {
         from: String,
@@ -243,7 +248,10 @@ impl App {
         let heading = match &dialog {
             Dialog::None => return,
             Dialog::Create(_) => "Имя и параметры архива",
-            Dialog::Unlock(_) | Dialog::TestPassword => "Введите пароль",
+            Dialog::Unlock(_) | Dialog::TestPassword | Dialog::TransferPassword { .. } => {
+                "Введите пароль"
+            }
+            Dialog::ConfirmDrop(_) => "Обновить файлы в архиве?",
             Dialog::Remove(_) => "Удаление файлов",
             Dialog::Rename { .. } => "Переименовать",
             Dialog::Extract(_) => "Путь и параметры извлечения",
@@ -293,6 +301,36 @@ impl App {
                             Some(true) => {
                                 done = true;
                                 self.test(ctx);
+                            }
+                            Some(false) => done = true,
+                            None => (),
+                        }
+                    }
+                    Dialog::TransferPassword { edit, input } => {
+                        if edit.is_none() {
+                            ui.label("После ввода пароля перетащите файлы ещё раз.");
+                        }
+                        password(ui, input, false);
+                        match footer(ui, "OK", !input.is_empty()) {
+                            Some(true) => {
+                                self.password = std::mem::take(input);
+                                if let Some(edit) = edit.take() {
+                                    self.edit(ctx, edit);
+                                }
+                                done = true;
+                            }
+                            Some(false) => done = true,
+                            None => (),
+                        }
+                    }
+                    Dialog::ConfirmDrop(edit) => {
+                        ui.label("В этой папке уже есть объекты с такими именами. Совпадающие файлы будут заменены.");
+                        match footer(ui, "Добавить и заменить", true) {
+                            Some(true) => {
+                                if let Some(edit) = edit.take() {
+                                    self.edit(ctx, edit);
+                                }
+                                done = true;
                             }
                             Some(false) => done = true,
                             None => (),

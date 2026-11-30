@@ -1,4 +1,6 @@
 mod dialogs;
+#[cfg(windows)]
+mod drag;
 mod files;
 mod theme;
 
@@ -15,7 +17,7 @@ use crate::settings::Settings;
 use crate::tasks::{Message, Task, Update};
 
 use dialogs::{Create, Dialog, ExtractForm};
-use files::{Sort, ViewRow};
+use files::{ArchiveFolders, DiskListing, Sort, ViewRow};
 
 /// С чем запущена программа.
 pub enum Launch {
@@ -71,11 +73,17 @@ pub(super) enum Cmd {
     ToggleToolbar,
     ToggleStatus,
     Exit,
+    #[cfg(windows)]
+    Drag {
+        path: String,
+        folder: bool,
+    },
 }
 
 struct Opened {
     path: PathBuf,
     inventory: Inventory,
+    folders: ArchiveFolders,
 }
 
 struct Active {
@@ -87,6 +95,14 @@ struct Active {
     cancelling: bool,
     hidden: bool,
     opening: Option<PathBuf>,
+    editing: bool,
+}
+
+#[cfg(windows)]
+struct PendingDrag {
+    path: String,
+    folder: bool,
+    selection_painted: bool,
 }
 
 pub struct App {
@@ -104,6 +120,7 @@ pub struct App {
     sort: Sort,
     view: Vec<ViewRow>,
     view_dirty: bool,
+    disk_listing: Option<DiskListing>,
     anchor: Option<usize>,
     scroll_to: Option<usize>,
     dialog: Dialog,
@@ -111,6 +128,15 @@ pub struct App {
     pending: Option<Pending>,
     notice: String,
     failed: bool,
+    #[cfg(windows)]
+    last_drag: Option<PathBuf>,
+    #[cfg(windows)]
+    pending_drag: Option<PendingDrag>,
+    #[cfg(windows)]
+    drag_messages: (
+        std::sync::mpsc::Sender<String>,
+        std::sync::mpsc::Receiver<String>,
+    ),
 }
 
 impl App {
@@ -140,6 +166,7 @@ impl App {
             sort: Sort::default(),
             view: Vec::new(),
             view_dirty: true,
+            disk_listing: None,
             anchor: None,
             scroll_to: None,
             dialog: Dialog::None,
@@ -147,6 +174,12 @@ impl App {
             pending: None,
             notice: String::new(),
             failed: false,
+            #[cfg(windows)]
+            last_drag: None,
+            #[cfg(windows)]
+            pending_drag: None,
+            #[cfg(windows)]
+            drag_messages: std::sync::mpsc::channel(),
         };
         let ctx = cc.egui_ctx.clone();
         match launch {
@@ -179,6 +212,8 @@ impl App {
         self.password = Zeroizing::new(String::new());
         if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {
             self.dir = parent.to_owned();
+            self.disk_listing = None;
+            self.view_dirty |= self.open.is_none();
         }
         self.start(
             ctx,
@@ -209,6 +244,7 @@ impl App {
             Request::Open { path, .. } => Some(path.clone()),
             _ => None,
         };
+        let editing = matches!(request, Request::Edit { .. });
         match Task::start(&request, self.settings.limits, ctx) {
             Ok(task) => {
                 self.active = Some(Active {
@@ -220,6 +256,7 @@ impl App {
                     cancelling: false,
                     hidden: false,
                     opening,
+                    editing,
                 });
             }
             Err(error) => self.error(format!("{error:#}")),
@@ -245,18 +282,17 @@ impl App {
                     }
                 }
                 Message::Result(result) => {
-                    let mut opening = None;
-                    if let Some(job) = self.active.take() {
-                        opening = job.opening;
-                        job.task.finish();
-                    }
+                    let Some(job) = self.active.take() else {
+                        return;
+                    };
+                    job.task.finish();
                     match *result {
-                        Ok(output) => self.completed(ctx, output),
+                        Ok(output) => self.completed(ctx, output, job.editing),
                         Err(error) => {
                             self.created_password = Zeroizing::new(String::new());
                             self.pending = None;
                             let reason = error.to_lowercase();
-                            if let Some(path) = opening.filter(|_| {
+                            if let Some(path) = job.opening.filter(|_| {
                                 reason.contains("password")
                                     || reason.contains("passphrase")
                                     || reason.contains("парол")
@@ -272,17 +308,27 @@ impl App {
         }
     }
 
-    fn completed(&mut self, ctx: &egui::Context, output: Output) {
+    fn completed(&mut self, ctx: &egui::Context, output: Output, editing: bool) {
         match output {
             Output::Open { path, inventory } => {
-                self.folder.clear();
-                self.search.clear();
-                self.show_find = false;
+                if !editing {
+                    self.folder.clear();
+                    self.search.clear();
+                    self.show_find = false;
+                    self.scroll_to = Some(0);
+                } else {
+                    self.notice = "Архив обновлён".to_owned();
+                }
                 self.selected.clear();
                 self.anchor = None;
                 self.view_dirty = true;
                 self.settings.remember(path.clone());
-                self.open = Some(Opened { path, inventory });
+                let folders = ArchiveFolders::new(&inventory.entries);
+                self.open = Some(Opened {
+                    path,
+                    inventory,
+                    folders,
+                });
                 match self.pending.take() {
                     Some(Pending::Extract) => self.begin_extract(ctx),
                     Some(Pending::Test) => self.test(ctx),
@@ -292,6 +338,7 @@ impl App {
             Output::Created(paths) => {
                 self.notice = format!("Архив сохранён. Файлов: {}", paths.len());
                 self.view_dirty = true;
+                self.disk_listing = None;
                 let password = std::mem::take(&mut self.created_password);
                 if let Some(path) = paths
                     .first()
@@ -314,6 +361,7 @@ impl App {
             } => {
                 self.notice = format!("Извлечено: {saved} · Пропущено: {skipped}");
                 self.view_dirty = true;
+                self.disk_listing = None;
                 if self.settings.open_destination {
                     launch_system(&destination);
                 }
@@ -398,18 +446,21 @@ impl App {
         self.search.clear();
         self.selected.clear();
         self.anchor = None;
+        self.scroll_to = Some(0);
         self.view_dirty = true;
     }
 
     fn go_dir(&mut self, dir: PathBuf) {
         self.path_edit = dir.display().to_string();
-        if dir.is_dir() {
+        if !dir.as_os_str().is_empty() {
             self.settings.last_dir = Some(dir.clone());
         }
         self.dir = dir;
+        self.disk_listing = None;
         self.search.clear();
         self.selected.clear();
         self.anchor = None;
+        self.scroll_to = Some(0);
         self.view_dirty = true;
     }
 
@@ -425,6 +476,16 @@ impl App {
 
     fn edit(&mut self, ctx: &egui::Context, action: ZipEdit) {
         if let Some(open) = &self.open {
+            if matches!(action, ZipEdit::Add { .. })
+                && self.password.is_empty()
+                && open.inventory.entries.iter().any(|entry| entry.encrypted)
+            {
+                self.dialog = Dialog::TransferPassword {
+                    edit: Some(action),
+                    input: Zeroizing::default(),
+                };
+                return;
+            }
             self.start(
                 ctx,
                 "Изменение ZIP",
@@ -546,6 +607,8 @@ impl App {
                 self.open = None;
                 self.folder.clear();
                 self.selected.clear();
+                self.anchor = None;
+                self.scroll_to = Some(0);
                 self.view_dirty = true;
             }
             Cmd::SaveCopy => {
@@ -667,7 +730,10 @@ impl App {
                     None => self.go_dir(PathBuf::new()),
                 },
             },
-            Cmd::Refresh => self.view_dirty = true,
+            Cmd::Refresh => {
+                self.disk_listing = None;
+                self.view_dirty = true;
+            }
             Cmd::Computer => {
                 self.open = None;
                 self.go_dir(PathBuf::new());
@@ -685,6 +751,85 @@ impl App {
             Cmd::ToggleToolbar => self.settings.show_toolbar = !self.settings.show_toolbar,
             Cmd::ToggleStatus => self.settings.show_status = !self.settings.show_status,
             Cmd::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            #[cfg(windows)]
+            Cmd::Drag { path, folder } => {
+                if !self.selected.contains(&path) {
+                    self.selected.clear();
+                    self.selected.insert(path.clone());
+                }
+                self.anchor = self.view.iter().position(|row| row.path == path);
+                self.pending_drag = Some(PendingDrag {
+                    path,
+                    folder,
+                    selection_painted: false,
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn drive_drag(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.drag_messages.1.try_recv() {
+            self.error(message);
+        }
+        let Some(pending) = self.pending_drag.as_mut() else {
+            return;
+        };
+        if !ctx.input(|input| input.pointer.primary_down()) || self.active.is_some() {
+            self.pending_drag = None;
+            return;
+        }
+        if !pending.selection_painted {
+            pending.selection_painted = true;
+            ctx.request_repaint();
+            return;
+        }
+        let Some(pending) = self.pending_drag.take() else {
+            return;
+        };
+        ctx.stop_dragging();
+        self.drag_entries(ctx, pending.path, pending.folder);
+        ctx.request_repaint();
+    }
+
+    #[cfg(windows)]
+    fn drag_entries(&mut self, ctx: &egui::Context, path: String, folder: bool) {
+        let Some(open) = &self.open else { return };
+        let selected: Vec<_> = self.selected.iter().cloned().collect();
+        let selection = crate::archive::Selection::new(&selected);
+        if self.password.is_empty()
+            && open
+                .inventory
+                .entries
+                .iter()
+                .any(|entry| entry.encrypted && selection.contains(&entry.name))
+        {
+            self.dialog = Dialog::TransferPassword {
+                edit: None,
+                input: Zeroizing::default(),
+            };
+            return;
+        }
+        let sender = self.drag_messages.0.clone();
+        let ctx = ctx.clone();
+        let transfer = drag::Drag::prepare(
+            open.path.clone(),
+            self.password.to_string(),
+            selected,
+            self.settings.limits,
+            Some(Box::new(move |message| {
+                if sender.send(message).is_ok() {
+                    ctx.request_repaint();
+                }
+            })),
+        );
+        let result = transfer.and_then(|transfer| {
+            self.last_drag = Some(transfer.root().to_owned());
+            transfer.start(path.rsplit('/').next().unwrap_or(&path), folder)
+        });
+        if let Err(error) = result {
+            self.error(format!("{error:#}"));
         }
     }
 
@@ -695,24 +840,48 @@ impl App {
                 .dropped_files
                 .iter()
                 .filter_map(|file| file.path.clone())
+                .filter(|path| {
+                    #[cfg(windows)]
+                    if self
+                        .last_drag
+                        .as_ref()
+                        .is_some_and(|root| path.starts_with(root))
+                    {
+                        return false;
+                    }
+                    !path.as_os_str().is_empty()
+                })
                 .collect()
         });
         if paths.is_empty() {
             return;
         }
-        if let [path] = paths.as_slice()
+        if self.editable() {
+            let names: BTreeSet<String> = paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .collect();
+            let matches_existing = self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.folders.has_matching_child(&self.folder, &names));
+            let action = ZipEdit::Add {
+                sources: paths,
+                folder: self.folder.clone(),
+            };
+            if matches_existing {
+                self.dialog = Dialog::ConfirmDrop(Some(action));
+            } else {
+                self.edit(ctx, action);
+            }
+        } else if self.open.is_some() {
+            self.error("Добавлять файлы можно в открытый ZIP-архив".to_owned());
+        } else if let [path] = paths.as_slice()
             && path.is_file()
             && files::looks_like_archive(path)
         {
             self.open_file(ctx, path.clone());
-        } else if self.editable() {
-            self.edit(
-                ctx,
-                ZipEdit::Add {
-                    sources: paths,
-                    folder: self.folder.clone(),
-                },
-            );
         } else {
             self.dialog = Dialog::Create(Create::new(&self.settings, paths));
         }
@@ -782,10 +951,12 @@ impl App {
             matches!(i.raw.hovered_files.as_slice(), [file]
                 if file.path.as_deref().is_some_and(files::looks_like_archive))
         });
-        let text = if archive_only {
-            "Отпустите, чтобы открыть архив"
-        } else if self.editable() {
+        let text = if self.editable() {
             "Отпустите, чтобы добавить в архив"
+        } else if self.open.is_some() {
+            "Добавление доступно в ZIP-архивах"
+        } else if archive_only {
+            "Отпустите, чтобы открыть архив"
         } else {
             "Отпустите файлы, чтобы открыть или упаковать"
         };
@@ -1065,7 +1236,8 @@ impl App {
                 theme::icon_font(14.0)
             } else {
                 egui::FontId::proportional(14.0)
-            }));
+            }))
+            .min_size(vec2(32.0, 24.0));
             if ui
                 .add_enabled(can, up)
                 .on_hover_text("На уровень выше (Backspace)")
@@ -1170,22 +1342,26 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.poll_disk_listing();
+        #[cfg(windows)]
+        self.drive_drag(ctx);
         if let Some(rect) = ctx.input(|input| input.viewport().inner_rect) {
             self.settings.size = [
                 rect.width() * ctx.zoom_factor(),
                 rect.height() * ctx.zoom_factor(),
             ];
         }
-        let ready = self.active.is_none();
-        let can = ready && matches!(self.dialog, Dialog::None);
+        if self.active.is_none() && matches!(self.dialog, Dialog::None) {
+            self.handle_drop(ctx);
+        }
+        let can = self.active.is_none() && matches!(self.dialog, Dialog::None);
         let mut cmds = Vec::new();
         if can {
-            self.handle_drop(ctx);
             self.shortcuts(ctx, &mut cmds);
             self.drop_overlay(ctx);
         }
         if self.view_dirty {
-            self.rebuild_view();
+            self.rebuild_view(ctx);
         }
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {
@@ -1223,6 +1399,9 @@ impl eframe::App for App {
             });
         for cmd in cmds {
             self.run_cmd(ctx, cmd);
+        }
+        if self.view_dirty {
+            ctx.request_repaint();
         }
         self.show_dialog(ctx);
         self.show_progress(ctx);

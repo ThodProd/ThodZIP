@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{self, Align, Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 
 use super::{App, Cmd, Mode};
+use crate::archive::Entry;
 
 #[derive(Default)]
 pub(super) struct Sort {
@@ -25,6 +27,21 @@ pub(super) struct ViewRow {
 }
 
 impl ViewRow {
+    fn archive(path: &str, name: &str, entry: Option<&Entry>) -> Self {
+        let folder = entry.is_none_or(|entry| entry.folder);
+        Self {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            folder,
+            up: false,
+            size: entry.filter(|_| !folder).map(|entry| entry.size),
+            packed: entry.filter(|_| !folder).and_then(|entry| entry.packed),
+            modified: entry
+                .map(|entry| entry.modified.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     fn up(path: String) -> Self {
         Self {
             path,
@@ -38,6 +55,52 @@ impl ViewRow {
     }
 }
 
+pub(super) struct ArchiveFolders(HashMap<String, BTreeMap<String, Option<usize>>>);
+
+impl ArchiveFolders {
+    pub(super) fn new(entries: &[Entry]) -> Self {
+        let mut folders = HashMap::<String, BTreeMap<String, Option<usize>>>::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let (mut parent, name) = split_name(&entry.name);
+            folders
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(name.to_owned(), Some(index));
+            while !parent.is_empty() {
+                let (ancestor, name) = split_name(parent);
+                let children = folders.entry(ancestor.to_owned()).or_default();
+                if children.contains_key(name) {
+                    break;
+                }
+                children.insert(name.to_owned(), None);
+                parent = ancestor;
+            }
+        }
+        Self(folders)
+    }
+
+    pub(super) fn has_matching_child(
+        &self,
+        folder: &str,
+        names: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        self.0.get(folder).is_some_and(|children| {
+            children
+                .keys()
+                .any(|name| names.contains(&name.to_lowercase()))
+        })
+    }
+}
+
+fn split_name(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+pub(super) enum DiskListing {
+    Loading(Receiver<Vec<ViewRow>>),
+    Ready(Vec<ViewRow>),
+}
+
 const NUM: usize = 9;
 const NAME: usize = 0;
 const SIZE: usize = 1;
@@ -45,28 +108,57 @@ const PACKED: usize = 2;
 const KIND: usize = 3;
 const DATE: usize = 4;
 
+fn table_cell(ui: &mut Ui, column: usize, add: impl FnOnce(&mut Ui)) {
+    let rect = ui.max_rect().shrink2(vec2(8.0, 0.0));
+    let layout = if matches!(column, NUM | SIZE | PACKED) {
+        egui::Layout::right_to_left(Align::Center)
+    } else {
+        egui::Layout::left_to_right(Align::Center)
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), add);
+}
+
 impl App {
     /// Пересобирает список строк (папка, поиск, сортировка).
-    pub(super) fn rebuild_view(&mut self) {
+    pub(super) fn rebuild_view(&mut self, ctx: &egui::Context) {
         self.view_dirty = false;
         let mut rows = match self.mode() {
             Mode::Archive => self.archive_rows(),
-            Mode::Browse => self.disk_rows(),
+            Mode::Browse => self.disk_rows(ctx),
         };
         let column = self.sort.column;
         let descending = self.sort.descending;
-        rows.sort_by(|a, b| {
-            b.up.cmp(&a.up).then(b.folder.cmp(&a.folder)).then_with(|| {
-                let order = match column {
-                    SIZE => a.size.cmp(&b.size),
-                    PACKED => a.packed.cmp(&b.packed),
-                    KIND => file_type(a).cmp(&file_type(b)),
-                    DATE => a.modified.cmp(&b.modified),
-                    _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                };
-                if descending { order.reverse() } else { order }
-            })
-        });
+        if column == NAME && descending {
+            rows.sort_by_cached_key(|row| {
+                (
+                    std::cmp::Reverse(row.up),
+                    std::cmp::Reverse(row.folder),
+                    std::cmp::Reverse(row.name.to_lowercase()),
+                )
+            });
+        } else if column == NAME {
+            rows.sort_by_cached_key(|row| {
+                (
+                    std::cmp::Reverse(row.up),
+                    std::cmp::Reverse(row.folder),
+                    row.name.to_lowercase(),
+                )
+            });
+        } else {
+            rows.sort_by(|a, b| {
+                b.up.cmp(&a.up).then(b.folder.cmp(&a.folder)).then_with(|| {
+                    let order = match column {
+                        SIZE => a.size.cmp(&b.size),
+                        PACKED => a.packed.cmp(&b.packed),
+                        KIND => file_type(a).cmp(&file_type(b)),
+                        DATE => a.modified.cmp(&b.modified),
+                        _ => a.name.cmp(&b.name),
+                    };
+                    if descending { order.reverse() } else { order }
+                })
+            });
+        }
+        self.anchor = self.anchor.filter(|&index| index < rows.len());
         self.view = rows;
     }
 
@@ -75,137 +167,174 @@ impl App {
             return Vec::new();
         };
         let query = self.search.trim().to_lowercase();
-        let prefix = if self.folder.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", self.folder)
-        };
-        let mut indexed: BTreeMap<String, ViewRow> = BTreeMap::new();
-        let make =
-            |path: &str, name: &str, folder: bool, entry: Option<&crate::archive::Entry>| ViewRow {
-                path: path.to_owned(),
-                name: name.to_owned(),
-                folder,
-                up: false,
-                size: entry.filter(|_| !folder).map(|entry| entry.size),
-                packed: entry.filter(|_| !folder).and_then(|entry| entry.packed),
-                modified: entry
-                    .map(|entry| entry.modified.clone())
-                    .unwrap_or_default(),
-            };
-        for entry in &open.inventory.entries {
-            if !query.is_empty() {
-                if entry.name.to_lowercase().contains(&query) {
-                    indexed.insert(
-                        entry.name.clone(),
-                        make(&entry.name, &entry.name, entry.folder, Some(entry)),
-                    );
-                }
-                continue;
-            }
-            let Some(suffix) = entry
-                .name
-                .strip_prefix(&prefix)
-                .filter(|suffix| !suffix.is_empty())
-            else {
-                continue;
-            };
-            if let Some((child, _)) = suffix.split_once('/') {
-                let path = &entry.name[..prefix.len() + child.len()];
-                indexed
-                    .entry(path.to_owned())
-                    .or_insert_with(|| make(path, child, true, None));
-            } else {
-                indexed.insert(
-                    entry.name.clone(),
-                    make(&entry.name, suffix, entry.folder, Some(entry)),
-                );
-            }
+        if !query.is_empty() {
+            return open
+                .inventory
+                .entries
+                .iter()
+                .filter(|entry| entry.name.to_lowercase().contains(&query))
+                .map(|entry| ViewRow::archive(&entry.name, &entry.name, Some(entry)))
+                .collect();
         }
-        let mut rows: Vec<ViewRow> = indexed.into_values().collect();
-        if !self.folder.is_empty() && query.is_empty() {
-            let parent = self.folder.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let mut rows: Vec<_> = open
+            .folders
+            .0
+            .get(&self.folder)
+            .into_iter()
+            .flatten()
+            .map(|(name, index)| {
+                let entry = index.and_then(|index| open.inventory.entries.get(index));
+                if let Some(entry) = entry {
+                    ViewRow::archive(&entry.name, name, Some(entry))
+                } else {
+                    let path = if self.folder.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}/{name}", self.folder)
+                    };
+                    ViewRow::archive(&path, name, None)
+                }
+            })
+            .collect();
+        if !self.folder.is_empty() {
+            let (parent, _) = split_name(&self.folder);
             rows.insert(0, ViewRow::up(parent.to_owned()));
         }
         rows
     }
 
-    fn disk_rows(&self) -> Vec<ViewRow> {
-        let mut rows = Vec::new();
-        if self.dir.as_os_str().is_empty() {
-            for letter in b'A'..=b'Z' {
-                let root = format!("{}:\\", letter as char);
-                if Path::new(&root).exists() {
-                    rows.push(ViewRow {
-                        path: root.clone(),
-                        name: root,
-                        folder: true,
-                        ..ViewRow::up(String::new())
-                    });
-                    rows.last_mut().map(|row| row.up = false);
+    pub(super) fn poll_disk_listing(&mut self) {
+        if let Some(DiskListing::Loading(receiver)) = &self.disk_listing {
+            match receiver.try_recv() {
+                Ok(rows) => {
+                    self.disk_listing = Some(DiskListing::Ready(rows));
+                    self.view_dirty |= self.open.is_none();
                 }
-            }
-            if rows.is_empty() {
-                rows.push(ViewRow {
-                    path: "/".to_owned(),
-                    name: "/".to_owned(),
-                    up: false,
-                    ..ViewRow::up(String::new())
-                });
-            }
-            return rows;
-        }
-        let parent = self
-            .dir
-            .parent()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        rows.push(ViewRow::up(parent));
-        let query = self.search.trim().to_lowercase();
-        if let Ok(read) = std::fs::read_dir(&self.dir) {
-            for item in read.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if !query.is_empty() && !name.to_lowercase().contains(&query) {
-                    continue;
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.disk_listing = Some(DiskListing::Ready(
+                        parent_row(&self.dir).into_iter().collect(),
+                    ));
+                    self.view_dirty |= self.open.is_none();
                 }
-                let Ok(meta) = item.metadata() else { continue };
-                if is_hidden(&meta) {
-                    continue;
-                }
-                let modified = meta
-                    .modified()
-                    .map(|time| {
-                        chrono::DateTime::<chrono::Local>::from(time)
-                            .format("%d.%m.%Y %H:%M")
-                            .to_string()
-                    })
-                    .unwrap_or_default();
-                rows.push(ViewRow {
-                    path: item.path().display().to_string(),
-                    name,
-                    folder: meta.is_dir(),
-                    up: false,
-                    size: meta.is_file().then(|| meta.len()),
-                    packed: None,
-                    modified,
-                });
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        rows
     }
 
+    fn disk_rows(&mut self, ctx: &egui::Context) -> Vec<ViewRow> {
+        let listing = self.disk_listing.get_or_insert_with(|| {
+            let (sender, receiver) = mpsc::channel();
+            let dir = self.dir.clone();
+            let ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("thodzip-directory".to_owned())
+                .spawn(move || {
+                    let rows = read_directory(&dir);
+                    if sender.send(rows).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
+            DiskListing::Loading(receiver)
+        });
+        match listing {
+            DiskListing::Ready(rows) => {
+                let query = self.search.trim().to_lowercase();
+                rows.iter()
+                    .filter(|row| {
+                        row.up || query.is_empty() || row.name.to_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect()
+            }
+            DiskListing::Loading(_) => parent_row(&self.dir).into_iter().collect(),
+        }
+    }
+}
+
+fn parent_row(dir: &Path) -> Option<ViewRow> {
+    (!dir.as_os_str().is_empty()).then(|| {
+        let parent = dir
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        ViewRow::up(parent)
+    })
+}
+
+fn read_directory(dir: &Path) -> Vec<ViewRow> {
+    let mut rows = Vec::new();
+    if dir.as_os_str().is_empty() {
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if Path::new(&root).exists() {
+                rows.push(ViewRow {
+                    path: root.clone(),
+                    name: root,
+                    folder: true,
+                    ..ViewRow::up(String::new())
+                });
+                rows.last_mut().map(|row| row.up = false);
+            }
+        }
+        if rows.is_empty() {
+            rows.push(ViewRow {
+                path: "/".to_owned(),
+                name: "/".to_owned(),
+                up: false,
+                ..ViewRow::up(String::new())
+            });
+        }
+        return rows;
+    }
+    rows.extend(parent_row(dir));
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for item in read.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = item.metadata() else { continue };
+            if is_hidden(&meta) {
+                continue;
+            }
+            let modified = meta
+                .modified()
+                .map(|time| {
+                    chrono::DateTime::<chrono::Local>::from(time)
+                        .format("%d.%m.%Y %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            rows.push(ViewRow {
+                path: item.path().display().to_string(),
+                name,
+                folder: meta.is_dir(),
+                up: false,
+                size: meta.is_file().then(|| meta.len()),
+                packed: None,
+                modified,
+            });
+        }
+    }
+    rows
+}
+
+impl App {
     pub(super) fn list(&mut self, ui: &mut Ui, ctx: &egui::Context, cmds: &mut Vec<Cmd>) {
         if self.view_dirty {
-            self.rebuild_view();
+            self.rebuild_view(ctx);
         }
         ui.style_mut().interaction.selectable_labels = false;
         let archive_mode = self.mode() == Mode::Archive;
         let editable = self.editable();
-        let columns: Vec<usize> = if archive_mode {
-            vec![NUM, NAME, SIZE, PACKED, KIND, DATE]
-        } else {
-            vec![NUM, NAME, SIZE, KIND, DATE]
-        };
+        let width = ui.available_width();
+        let mut columns = vec![NUM, NAME, SIZE];
+        if archive_mode && width >= 460.0 {
+            columns.push(PACKED);
+        }
+        if width >= 540.0 {
+            columns.push(DATE);
+        }
+        if width >= 700.0 {
+            columns.push(KIND);
+        }
         let title = |column: usize| match column {
             NUM => "№",
             NAME => "Имя",
@@ -215,9 +344,12 @@ impl App {
             _ => "Изменён",
         };
         let mut select: Option<(usize, bool, bool)> = None;
+        let mut pressed = None;
         let mut enter: Option<usize> = None;
         let mut context: Option<usize> = None;
         let mut sort_click: Option<usize> = None;
+        #[cfg(windows)]
+        let mut drag = None;
         let scroll = self.scroll_to.take();
         let frame = egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
@@ -227,26 +359,38 @@ impl App {
             ));
         frame.show(ui, |ui| {
             let mut table = TableBuilder::new(ui)
+                .id_salt("file-list")
                 .striped(true)
-                .resizable(true)
-                .sense(Sense::click())
+                .sense(if cfg!(windows) && archive_mode {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                })
+                .animate_scrolling(false)
                 .auto_shrink([false, false]);
             for column in &columns {
                 table = match *column {
-                    NUM => table.column(Column::initial(44.0).at_least(32.0).clip(true)),
-                    NAME => table.column(Column::remainder().at_least(200.0).clip(true)),
-                    SIZE | PACKED => table.column(Column::initial(84.0).at_least(50.0).clip(true)),
-                    KIND => table.column(Column::initial(130.0).at_least(50.0).clip(true)),
-                    _ => table.column(Column::initial(120.0).at_least(50.0).clip(true)),
+                    NUM => table.column(Column::exact(38.0).clip(true)),
+                    NAME => table.column(Column::remainder().clip(true)),
+                    SIZE | PACKED => table.column(Column::exact(90.0).clip(true)),
+                    KIND => table.column(Column::exact(106.0).clip(true)),
+                    _ => table.column(Column::exact(126.0).clip(true)),
                 };
             }
-            if let Some(index) = scroll {
+            if scroll == Some(0) {
+                table = table.vertical_scroll_offset(0.0);
+            } else if let Some(index) = scroll {
                 table = table.scroll_to_row(index, Some(Align::Center));
             }
             let rows = &self.view;
             let selected = &self.selected;
+            let picking = ctx.input(|input| {
+                input.pointer.button_pressed(egui::PointerButton::Primary)
+                    && !input.modifiers.command
+                    && !input.modifiers.shift
+            });
             table
-                .header(24.0, |mut header| {
+                .header(26.0, |mut header| {
                     for column in &columns {
                         header.col(|ui| {
                             let arrow = if *column == self.sort.column {
@@ -254,72 +398,96 @@ impl App {
                             } else {
                                 ""
                             };
-                            let label = egui::Label::new(
-                                egui::RichText::new(format!("{}{arrow}", title(*column))).strong(),
-                            )
-                            .sense(Sense::click());
-                            if ui.add(label).clicked() && *column != NUM {
-                                sort_click = Some(*column);
+                            if *column != NUM {
+                                let response = ui.interact(
+                                    ui.max_rect(),
+                                    ui.id().with("sort"),
+                                    Sense::click(),
+                                );
+                                if response.hovered() {
+                                    ui.painter().rect_filled(
+                                        response.rect,
+                                        3.0,
+                                        ui.visuals().widgets.hovered.weak_bg_fill,
+                                    );
+                                }
+                                if response.clicked() {
+                                    sort_click = Some(*column);
+                                }
                             }
+                            table_cell(ui, *column, |ui| {
+                                if *column == NAME {
+                                    ui.add_space(22.0);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{}{arrow}", title(*column)))
+                                            .strong(),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     }
                 })
                 .body(|body| {
-                    body.rows(22.0, rows.len(), |mut row| {
+                    body.rows(24.0, rows.len(), |mut row| {
                         let index = row.index();
                         let item = &rows[index];
                         row.set_selected(selected.contains(&item.path));
                         for column in &columns {
-                            row.col(|ui| match *column {
-                                NUM => {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if !item.up {
-                                                ui.weak(
-                                                    (index + 1 - usize::from(rows[0].up))
-                                                        .to_string(),
-                                                );
-                                            }
-                                        },
-                                    );
-                                }
-                                NAME => {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        row_icon(ui, item);
-                                        ui.add(egui::Label::new(&item.name).truncate());
-                                    });
-                                }
-                                SIZE => {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if let Some(size) = item.size {
-                                                ui.label(group_digits(size));
-                                            }
-                                        },
-                                    );
-                                }
-                                PACKED => {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if let Some(packed) = item.packed {
-                                                ui.label(group_digits(packed));
-                                            }
-                                        },
-                                    );
-                                }
-                                KIND => {
-                                    ui.label(file_type(item));
-                                }
-                                _ => {
-                                    ui.label(&item.modified);
-                                }
+                            row.col(|ui| {
+                                table_cell(ui, *column, |ui| match *column {
+                                    NUM => {
+                                        if !item.up {
+                                            ui.weak(
+                                                (index + 1 - usize::from(rows[0].up)).to_string(),
+                                            );
+                                        }
+                                    }
+                                    NAME => {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            row_icon(ui, item);
+                                            ui.add(egui::Label::new(&item.name).truncate())
+                                                .on_hover_text(&item.name);
+                                        });
+                                    }
+                                    SIZE => {
+                                        if let Some(size) = item.size {
+                                            ui.label(group_digits(size));
+                                        }
+                                    }
+                                    PACKED => {
+                                        if let Some(packed) = item.packed {
+                                            ui.label(group_digits(packed));
+                                        }
+                                    }
+                                    KIND => {
+                                        ui.add(egui::Label::new(file_type(item)).truncate());
+                                    }
+                                    _ => {
+                                        ui.add(egui::Label::new(&item.modified).truncate());
+                                    }
+                                })
                             });
                         }
                         let response = row.response();
+                        if picking
+                            && archive_mode
+                            && !item.up
+                            && !selected.contains(&item.path)
+                            && response.is_pointer_button_down_on()
+                        {
+                            pressed = Some(index);
+                        }
+                        #[cfg(windows)]
+                        if archive_mode
+                            && !item.up
+                            && response.drag_started_by(egui::PointerButton::Primary)
+                        {
+                            drag = Some((item.path.clone(), item.folder));
+                        }
                         if response.double_clicked() {
                             enter = Some(index);
                         } else if response.clicked() {
@@ -336,9 +504,15 @@ impl App {
                     });
                 });
         });
+        #[cfg(windows)]
+        if let Some((path, folder)) = drag {
+            cmds.push(Cmd::Drag { path, folder });
+            return;
+        }
         if let Some(column) = sort_click {
             self.sort.descending = column == self.sort.column && !self.sort.descending;
             self.sort.column = column;
+            self.anchor = None;
             self.view_dirty = true;
         }
         if let Some(index) = context {
@@ -351,6 +525,9 @@ impl App {
         }
         if let Some((index, ctrl, shift)) = select {
             self.select_row(index, ctrl, shift);
+        } else if let Some(index) = pressed {
+            self.select_row(index, false, false);
+            ctx.request_repaint();
         }
         if let Some(index) = enter {
             self.open_row(ctx, index);
@@ -363,6 +540,7 @@ impl App {
         };
         if row.up {
             self.selected.clear();
+            self.anchor = Some(index);
             return;
         }
         if shift && let Some(anchor) = self.anchor {

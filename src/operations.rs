@@ -267,19 +267,11 @@ fn transfer(
 ) -> Result<()> {
     let archive = archive::inventory(path, password, limits, &mut || report.check())?;
     archive.validate(limits)?;
+    let selection = archive::Selection::new(selected);
     let total = archive
         .entries
         .iter()
-        .filter(|entry| {
-            selected.is_empty()
-                || selected.iter().any(|name| {
-                    entry.name == *name
-                        || entry
-                            .name
-                            .strip_prefix(name)
-                            .is_some_and(|tail| tail.starts_with('/'))
-                })
-        })
+        .filter(|entry| selection.contains(&entry.name))
         .map(|entry| entry.size)
         .sum();
     let by_name: std::collections::HashMap<_, _> = archive

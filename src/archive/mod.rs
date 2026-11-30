@@ -174,14 +174,27 @@ type Visit<'a> = dyn FnMut(&Entry, &mut dyn Read) -> Result<()> + 'a;
 type Check<'a> = dyn FnMut() -> Result<()> + 'a;
 type Progress<'a> = dyn FnMut(&str, u64) -> Result<()> + 'a;
 
-fn is_selected(name: &str, selected: &[String]) -> bool {
-    selected.is_empty()
-        || selected.iter().any(|item| {
-            name == item
-                || name
-                    .strip_prefix(item)
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
+pub(crate) struct Selection<'a>(std::collections::HashSet<&'a str>);
+
+impl<'a> Selection<'a> {
+    pub(crate) fn new(names: &'a [String]) -> Self {
+        Self(names.iter().map(String::as_str).collect())
+    }
+
+    pub(crate) fn contains(&self, mut name: &str) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        loop {
+            if self.0.contains(name) {
+                return true;
+            }
+            let Some((parent, _)) = name.rsplit_once('/') else {
+                return false;
+            };
+            name = parent;
+        }
+    }
 }
 
 fn buffered_file(path: &Path) -> Result<std::io::BufReader<std::fs::File>> {

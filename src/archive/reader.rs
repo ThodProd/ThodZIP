@@ -12,7 +12,7 @@ use super::tar_reader::{self, Filter};
 use super::volumes::{Source, VolumeReader};
 #[cfg(windows)]
 use super::windows_archive::ReadArchive;
-use super::{Check, Entry, Inventory, Visit, is_selected};
+use super::{Check, Entry, Inventory, Selection, Visit};
 use crate::security::{Limits, archive_path, is_redirect};
 
 #[derive(Clone, Copy)]
@@ -171,6 +171,7 @@ pub fn visit(
     check: &mut Check<'_>,
     visit: &mut Visit<'_>,
 ) -> Result<()> {
+    let selection = Selection::new(selected);
     let mut emit = |mut entry: Entry, reader: &mut dyn Read| -> Result<()> {
         entry.name = archive_path(&entry.name, limits.depth)?;
         ensure!(
@@ -178,7 +179,7 @@ pub fn visit(
             "Ссылка или специальный файл: {}",
             entry.name
         );
-        if is_selected(&entry.name, selected) {
+        if selection.contains(&entry.name) {
             visit(&entry, reader)?;
         }
         Ok(())
@@ -191,7 +192,7 @@ pub fn visit(
                 check()?;
                 let metadata = zip_entry(&archive.by_index_raw(index)?)?;
                 let name = archive_path(&metadata.name, limits.depth)?;
-                if !is_selected(&name, selected) {
+                if !selection.contains(&name) {
                     continue;
                 }
                 let mut reader = if metadata.encrypted {
@@ -371,6 +372,7 @@ fn external_visit(
     emit: &mut Emit<'_>,
 ) -> Result<()> {
     let (_, entries) = external::list(tool, path, password, check)?;
+    let selection = Selection::new(selected);
     let mut wanted = Vec::new();
     for mut entry in entries {
         entry.name = entry
@@ -380,7 +382,7 @@ fn external_visit(
             .to_owned();
         let name = archive_path(&entry.name, depth)?;
         ensure!(!entry.special, "Ссылка или специальный файл: {name}");
-        if is_selected(&name, selected) {
+        if selection.contains(&name) {
             entry.name = name;
             wanted.push(entry);
         }
